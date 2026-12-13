@@ -26,6 +26,12 @@ Commercial tools like Wispr Flow and Superwhisper wrap 120MB+ Electron container
   - 100% private and offline: audio bytes never touch the network.
   - Isolated inside a dedicated background `actor WhisperTranscriptionActor` off the main thread to prevent UI hitches during model loading and tensor evaluation.
   - Automatic model caching in `~/Library/Application Support/KansoDictate/models` (defaults to `openai_whisper-base` for sub-100ms chunk processing).
+- **Local Whistle Engine (16.9 MB)**:
+  - Ultra-light on-device speech model by Cactus Compute — a 16.9 MB download (first use), CPU-only, Apache-2.0 — a fraction of WhisperKit's size with near-instant results on release.
+  - Seven languages: English, German, French, Spanish, Italian, Dutch, and Polish (a model limitation; other languages stay on WhisperKit or a remote provider).
+  - **Live preview**: while holding the trigger, committed words and the still-unconfirmed tail stream into the floating HUD.
+  - **Live insertion (opt-in, off by default)**: committed words paste into the frontmost app as you speak, Wispr Flow-style; your clipboard is restored when you release. Each chunk is its own undo unit, and switching apps mid-dictation pauses insertion (the full text is saved to history instead).
+  - Vocabulary biasing via a keywords list in Settings (names, places, jargon the model should favour).
 - **Remote Cloud Turbo Engine (OpenAI-Compatible + Free-Tier Engines)**:
   - Universal REST client supporting any endpoint implementing `/v1/audio/transcriptions` (Groq, OpenAI, Cloudflare, Ollama, self-hosted vLLM/LocalAI).
   - One-click presets for cheap drop-ins: Mistral Voxtral (`voxtral-mini-latest`), Fireworks AI (Whisper turbo), Together AI (Whisper Large v3).
@@ -77,7 +83,7 @@ Commercial tools like Wispr Flow and Superwhisper wrap 120MB+ Electron container
 │   DictationCoordinator  │ ──(Micro-Tap Guard: Duration >= 0.3s)
 └─────────────────────────┘
           │
-          ├──► Mode = Local  ──► [WhisperKitEngine (ANE CoreML)]
+          ├──► Mode = Local  ──► [WhisperKitEngine / WhistleEngine]
           └──► Mode = Remote ──► [OpenAICompatibleSTTEngine (Groq/OpenAI)]
           │
           ▼ (TranscriptionResult)
@@ -239,6 +245,7 @@ kanso-dictate/
 │   ├── ci/verify-local.sh                      # Pre-commit checks (single source of truth)
 │   ├── build-app.sh                            # Automated .app packager with codesign
 │   ├── build-dmg.sh                            # Drag-to-Applications DMG packager
+│   ├── fetch-cactus.sh                         # Pinned Cactus engine fetch + SHA-256 verification
 │   └── make-icon.swift                         # Art → masked .icns icon pipeline
 ├── Sources/
 │   ├── KansoCore/                              # Core domain & infrastructure library
@@ -249,7 +256,8 @@ kanso-dictate/
 │   │   │   └── DictationCoordinator.swift      # Pipeline state machine (@MainActor)
 │   │   ├── Engines/
 │   │   │   ├── OpenAICompatibleSTTEngine.swift # Remote REST multipart STT client
-│   │   │   └── WhisperKitEngine.swift          # Local Apple Neural Engine CoreML engine
+│   │   │   ├── WhisperKitEngine.swift          # Local Apple Neural Engine CoreML engine
+│   │   │   └── WhistleEngine.swift             # Local 16.9MB CPU speech model (+ live streaming)
 │   │   ├── Hotkey/
 │   │   │   └── EventTapManager.swift           # CGEventTap Right Option PTT listener
 │   │   ├── Injection/
