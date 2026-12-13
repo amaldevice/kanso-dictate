@@ -51,16 +51,15 @@ public final class FloatingHUDController: ObservableObject {
             .store(in: &cancellables)
 
         // Live preview text changes the fitting size; grow/shrink the panel.
-        coordinator.$liveCommittedText
+        bindResize(to: coordinator.$liveCommittedText)
+        bindResize(to: coordinator.$livePendingText)
+        bindResize(to: coordinator.$liveInsertionPaused)
+    }
+
+    private func bindResize<P: Publisher>(to publisher: P) where P.Failure == Never {
+        publisher
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] (_: String) in
-                guard let self else { return }
-                self.schedulePanelResize()
-            }
-            .store(in: &cancellables)
-        coordinator.$livePendingText
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] (_: String) in
+            .sink { [weak self] _ in
                 guard let self else { return }
                 self.schedulePanelResize()
             }

@@ -27,6 +27,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var elevenlabsModel: String
     @Published public var whistleLanguage: String
     @Published public var whistleKeywords: String
+    @Published public var whistleLiveInsertion: Bool
     @Published public var pttTrigger: PTTTriggerKey
     public let permissionCoordinator: PermissionPollingCoordinator
     public var onSettingsChanged: (@MainActor () -> Void)?
@@ -61,6 +62,9 @@ public final class SettingsViewModel: ObservableObject {
         self.elevenlabsModel = UserDefaults.standard.string(forKey: "elevenlabs_model") ?? ElevenLabsSTTConfig.defaultModel
         self.whistleLanguage = UserDefaults.standard.string(forKey: "whistle_language") ?? ""
         self.whistleKeywords = UserDefaults.standard.string(forKey: "whistle_keywords") ?? ""
+        self.whistleLiveInsertion = UserDefaults.standard.bool(
+            forKey: DictationCoordinator.liveInsertionEnabledDefaultsKey
+        )
     }
 
     @Published public var whistleModelStatusText: String = "Checking model…"
@@ -118,6 +122,7 @@ public final class SettingsViewModel: ObservableObject {
         UserDefaults.standard.set(elevenlabsModel, forKey: "elevenlabs_model")
         UserDefaults.standard.set(whistleLanguage, forKey: "whistle_language")
         UserDefaults.standard.set(whistleKeywords, forKey: "whistle_keywords")
+        UserDefaults.standard.set(whistleLiveInsertion, forKey: DictationCoordinator.liveInsertionEnabledDefaultsKey)
         pttTrigger.save()
         onSettingsChanged?()
     }
@@ -311,6 +316,13 @@ public struct SettingsView: View {
                         Task { await viewModel.downloadWhistleModel() }
                     }
                     .disabled(viewModel.whistleIsDownloading)
+
+                    Toggle("Insert text live into the target app", isOn: $viewModel.whistleLiveInsertion)
+                        .onChange(of: viewModel.whistleLiveInsertion) { viewModel.save() }
+
+                    Text("Words appear in the frontmost app as you speak. Only confirmed words are inserted — the unconfirmed tail waits. Each chunk pastes as its own undo unit. If you switch apps mid-dictation, insertion pauses (the full text is saved to history). Apps or fields that reject synthetic paste — including password fields — are not supported. A tap-to-toggle trigger mode is a separate later feature.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
 
                     TextField("Language Override (blank = auto-detect):", text: $viewModel.whistleLanguage)
                         .textFieldStyle(.roundedBorder)

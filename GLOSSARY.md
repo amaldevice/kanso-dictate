@@ -26,7 +26,10 @@ A speech-to-text implementation running entirely on-device, either via `WhisperK
 A Local STT Engine that also conforms to the live-streaming capability: it transcribes recorder chunks (1 s of 16 kHz mono) while recording is in progress and returns committed deltas plus a pending tail per chunk. Currently only `Whistle` implements it; batch-only engines (WhisperKit, remote) are unaffected.
 
 ### Live Preview
-The in-HUD rendering of a live session's committed text (append-only, primary styling) and pending tail (dimmed/italic) while the user is still holding Push-To-Talk. Preview text is never inserted into the target app; on release the pasted text always comes from a full batch transcription of the same audio.
+The in-HUD rendering of a live session's committed text (append-only, primary styling) and pending tail (dimmed/italic) while the user is still holding Push-To-Talk. With live insertion off, preview text is never inserted into the target app and the pasted text comes from a full batch transcription of the same audio on release.
+
+### Live Insertion
+The opt-in mode (Whistle provider only) where each committed delta is pasted into the frontmost app at the cursor while still holding Push-To-Talk, via a `LiveTextInjectorSession` that snapshots the clipboard once and restores it once at session end. The unconfirmed pending tail is never inserted speculatively; switching apps (or changing the clipboard) mid-session pauses insertion and preserves the full transcript in history, flagged incomplete.
 
 ### Remote STT Engine
 A speech-to-text implementation sending audio over HTTP to a cloud endpoint: either an OpenAI-compatible `/v1/audio/transcriptions` endpoint (e.g. Groq, OpenAI, Mistral Voxtral, Fireworks AI, Together AI, Ollama, self-hosted vLLM) or a first-class proprietary engine (Gemini Developer API, Deepgram, Cloudflare Workers AI, AssemblyAI, Speechmatics, Rev.ai, ElevenLabs Scribe).

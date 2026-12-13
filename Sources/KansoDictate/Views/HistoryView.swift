@@ -55,6 +55,15 @@ public struct HistoryView: View {
                                 .padding(.vertical, 2)
                                 .background(Color.secondary.opacity(0.15))
                                 .cornerRadius(4)
+                            if record.isIncomplete {
+                                Text("Incomplete")
+                                    .font(.caption2)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.orange.opacity(0.2))
+                                    .foregroundColor(.orange)
+                                    .cornerRadius(4)
+                            }
                             Spacer()
                             Text(record.timestamp, style: .time)
                                 .font(.caption2)

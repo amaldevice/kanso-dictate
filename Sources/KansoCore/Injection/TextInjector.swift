@@ -52,12 +52,20 @@ public final class TextInjector: @unchecked Sendable {
     public let restoreDelayMs: UInt64
     private let pasteboard: NSPasteboard
 
+    /// Supplies the frontmost application's PID for live-session focus
+    /// guarding. Injectable for tests; defaults to the real frontmost app.
+    public let frontmostPIDProvider: @Sendable () -> pid_t?
+
     public init(
         restoreDelayMs: UInt64 = 200,
-        pasteboard: NSPasteboard = .general
+        pasteboard: NSPasteboard = .general,
+        frontmostPIDProvider: @escaping @Sendable () -> pid_t? = {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier
+        }
     ) {
         self.restoreDelayMs = restoreDelayMs
         self.pasteboard = pasteboard
+        self.frontmostPIDProvider = frontmostPIDProvider
     }
 
     /// Captures a complete multi-type snapshot of the general pasteboard.
@@ -183,5 +191,119 @@ public final class TextInjector: @unchecked Sendable {
             try? await Task.sleep(nanoseconds: restoreDelayMs * 1_000_000)
             Self.restoreSnapshot(snapshot, to: pasteboard, expectedChangeCount: expectedChangeCount)
         }
+    }
+
+    /// Begins a live-insertion session: snapshots the clipboard once and
+    /// captures the frontmost app. Deltas are appended chunk-by-chunk via
+    /// `LiveTextInjectorSession.append` and the clipboard is restored exactly
+    /// once by `finish()` (unless the user copied something meanwhile).
+    public func beginLiveSession() -> LiveTextInjectorSession {
+        LiveTextInjectorSession(
+            injector: self,
+            pasteboard: pasteboard,
+            snapshot: Self.captureSnapshot(from: pasteboard),
+            initialChangeCount: pasteboard.changeCount,
+            targetPID: frontmostPIDProvider(),
+            frontmostPIDProvider: frontmostPIDProvider
+        )
+    }
+}
+
+/// Append-only text insertion session for live dictation.
+///
+/// Committed stream deltas arrive monotonic (never revised), so each append
+/// pastes exactly one new suffix at the cursor — previously inserted text is
+/// never edited or retracted. Focus is verified before every append: if the
+/// frontmost app changed since `beginLiveSession`, the append is refused
+/// (`.focusLost`) rather than typing into the wrong app.
+public final class LiveTextInjectorSession: @unchecked Sendable {
+    public enum AppendResult: Sendable, Equatable {
+        case inserted
+        case focusLost
+        /// The clipboard changed outside this session (e.g. the user copied
+        /// something mid-dictation): refuse to stage over their copy.
+        case clipboardChanged
+        case empty
+    }
+
+    private let injector: TextInjector
+    private let pasteboard: NSPasteboard
+    private let snapshot: PasteboardSnapshot
+    private let initialChangeCount: Int
+    private let targetPID: pid_t?
+    private let frontmostPIDProvider: @Sendable () -> pid_t?
+    private let lock = NSLock()
+    private var lastStagedChangeCount: Int?
+    private var finished = false
+
+    init(
+        injector: TextInjector,
+        pasteboard: NSPasteboard,
+        snapshot: PasteboardSnapshot,
+        initialChangeCount: Int,
+        targetPID: pid_t?,
+        frontmostPIDProvider: @escaping @Sendable () -> pid_t?
+    ) {
+        self.injector = injector
+        self.pasteboard = pasteboard
+        self.snapshot = snapshot
+        self.initialChangeCount = initialChangeCount
+        self.targetPID = targetPID
+        self.frontmostPIDProvider = frontmostPIDProvider
+    }
+
+    /// Stages and pastes one delta suffix exactly as given (leading/trailing
+    /// spacing is significant mid-sentence), atomically against `finish()`.
+    /// Refuses when the frontmost app changed, or when the clipboard was
+    /// changed outside this session since the last staged delta (staging
+    /// would clobber that content). After finishing, always `.empty`.
+    public func append(_ text: String) throws -> AppendResult {
+        guard !text.isEmpty else { return .empty }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finished else { return .empty }
+        guard frontmostPIDProvider() == targetPID else { return .focusLost }
+        let expectedChangeCount = lastStagedChangeCount ?? initialChangeCount
+        guard pasteboard.changeCount == expectedChangeCount else { return .clipboardChanged }
+
+        lastStagedChangeCount = injector.stageTransientText(text)
+        try injector.postPasteKeystroke()
+        return .inserted
+    }
+
+    /// Claims finish exactly once; returns the staged change count to restore
+    /// against, or nil when already finished or nothing was ever staged.
+    private func claimFinish() -> Int? {
+        lock.withLock {
+            if finished { return nil }
+            finished = true
+            return lastStagedChangeCount
+        }
+    }
+
+    /// Schedules the clipboard restore after the injector's grace delay (so
+    /// the target app can consume the final paste first, like `inject()`).
+    /// Fire-and-forget variant used on supersede/micro-tap cleanup paths.
+    public func finish() {
+        guard let stagedChangeCount = claimFinish() else { return }
+        let delayMs = injector.restoreDelayMs
+        let snapshot = self.snapshot
+        let pasteboard = self.pasteboard
+        Task {
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            TextInjector.restoreSnapshot(snapshot, to: pasteboard, expectedChangeCount: stagedChangeCount)
+        }
+    }
+
+    /// Like `finish()` but awaits the grace delay and restore — used on the
+    /// normal release path so the clipboard is settled before the next cycle.
+    public func finishAndWait() async {
+        guard let stagedChangeCount = claimFinish() else { return }
+        try? await Task.sleep(nanoseconds: injector.restoreDelayMs * 1_000_000)
+        TextInjector.restoreSnapshot(
+            snapshot,
+            to: pasteboard,
+            expectedChangeCount: stagedChangeCount
+        )
     }
 }

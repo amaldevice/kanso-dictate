@@ -7,20 +7,43 @@ public struct HistoryRecord: Identifiable, Codable, Sendable, Equatable {
     public let durationSeconds: Double
     public let engineIdentifier: String
     public let timestamp: Date
+    /// True when live insertion delivered only part of the transcript
+    /// (stream failure mid-dictation), or the full text was saved to history
+    /// without being inserted (focus lost mid-session).
+    public let isIncomplete: Bool
 
     public init(
         id: UUID = UUID(),
         text: String,
         durationSeconds: Double,
         engineIdentifier: String,
-        timestamp: Date = Date()
+        timestamp: Date = Date(),
+        isIncomplete: Bool = false
     ) {
         self.id = id
         self.text = text
         self.durationSeconds = durationSeconds
         self.engineIdentifier = engineIdentifier
         self.timestamp = timestamp
+        self.isIncomplete = isIncomplete
     }
+
+    // Custom decoding so history files written before `isIncomplete` existed
+    // still load (missing key decodes as false — a complete record).
+    private enum CodingKeys: String, CodingKey {
+        case id, text, durationSeconds, engineIdentifier, timestamp, isIncomplete
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        text = try container.decode(String.self, forKey: .text)
+        durationSeconds = try container.decode(Double.self, forKey: .durationSeconds)
+        engineIdentifier = try container.decode(String.self, forKey: .engineIdentifier)
+        timestamp = try container.decode(Date.self, forKey: .timestamp)
+        isIncomplete = try container.decodeIfPresent(Bool.self, forKey: .isIncomplete) ?? false
+    }
+    // Encoding stays compiler-synthesized from the CodingKeys above.
 }
 
 /// Thread-safe local file-backed history storage.
