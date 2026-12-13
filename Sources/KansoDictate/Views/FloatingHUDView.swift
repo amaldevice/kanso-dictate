@@ -23,6 +23,11 @@ public struct FloatingHUDView: View {
                     .frame(maxWidth: 380, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if coordinator.liveInsertionPaused {
+                Text("Insertion paused — app changed")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.orange)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)

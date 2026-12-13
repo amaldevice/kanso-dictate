@@ -298,6 +298,197 @@ func runCoordinatorPipelineTests() async {
     print("✔ DictationCoordinator live error falls back to batch verified")
     await testLiveEngineSwitchMidRecordingCancelsPreview()
     print("✔ DictationCoordinator engine switch mid-live-recording cancels preview verified")
+    await testLiveInsertionAppendsCommittedDeltasAndRestoresClipboard()
+    print("✔ DictationCoordinator live insertion appends deltas and restores clipboard verified")
+    await testLiveInsertionFocusLossPausesAndSavesToHistory()
+    print("✔ DictationCoordinator live insertion focus-loss path verified")
+    await testLiveInsertionStreamErrorRecordsPartialAsIncomplete()
+    print("✔ DictationCoordinator live insertion stream-error partial history verified")
+    await testLiveInsertionMicroTapInsertsNothing()
+    print("✔ DictationCoordinator live insertion micro-tap verified")
+}
+
+@MainActor
+private func makeInsertionCoordinator(
+    recorder: PipelineMockChunkRecorder,
+    engine: ControllableLiveEngine,
+    pasteboard: NSPasteboard,
+    frontmost: LockedBox<pid_t?>
+) -> (coordinator: DictationCoordinator, historyStore: HistoryStore, cleanup: () -> Void) {
+    let injector = TextInjector(restoreDelayMs: 0, pasteboard: pasteboard, frontmostPIDProvider: { frontmost.value })
+    let tempHistoryURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("test_insertion_history_\(UUID().uuidString).json")
+    let historyStore = HistoryStore(fileURL: tempHistoryURL)
+    let coordinator = DictationCoordinator(
+        recorder: recorder,
+        injector: injector,
+        historyStore: historyStore,
+        activeEngine: engine
+    )
+    coordinator.liveInsertionEnabled = true
+    return (coordinator, historyStore, {
+        try? FileManager.default.removeItem(at: tempHistoryURL)
+    })
+}
+
+@MainActor
+private func testLiveInsertionAppendsCommittedDeltasAndRestoresClipboard() async {
+    let pasteboard = NSPasteboard.withUniqueName()
+    pasteboard.clearContents()
+    pasteboard.setString("ORIGINAL", forType: .string)
+    let frontmost = LockedBox<pid_t?>(100)
+    let recorder = PipelineMockChunkRecorder(stubbedDuration: 3.0)
+    let engine = scriptedLiveEngine()
+    let (coordinator, historyStore, cleanup) = makeInsertionCoordinator(
+        recorder: recorder, engine: engine, pasteboard: pasteboard, frontmost: frontmost
+    )
+    defer { cleanup() }
+
+    coordinator.startDictation()
+    assert(coordinator.state == .recording)
+
+    recorder.pushChunk([0.1]) // delta "", pending only: nothing inserted yet
+    await pollUntil { coordinator.livePendingText == "Turn off the kitchen." }
+    assert(coordinator.liveInsertedText.isEmpty, "Pending must never be inserted")
+    assert(pasteboard.string(forType: .string) == "ORIGINAL", "Clipboard untouched until first commit")
+
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.liveInsertedText == "Turn off the" }
+    assert(pasteboard.string(forType: .string) == "Turn off the", "First committed delta must be staged verbatim")
+
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.liveInsertedText == "Turn off the kitchen lights." }
+    assert(
+        pasteboard.string(forType: .string) == " kitchen lights.",
+        "Second append must stage only the new suffix (with joining space), got '\(pasteboard.string(forType: .string) ?? "nil")'"
+    )
+
+    coordinator.stopDictation()
+    await pollUntil { coordinator.state == .idle }
+    assert(coordinator.state == .idle, "Live insertion cycle should finish at .idle, got \(coordinator.state)")
+    assert(coordinator.lastTranscribedText == "Turn off the kitchen lights. Please.", "Got '\(coordinator.lastTranscribedText)'")
+    assert(historyStore.records.count == 1, "Exactly one history record expected")
+    assert(historyStore.records.first?.text == "Turn off the kitchen lights. Please.")
+    assert(historyStore.records.first?.isIncomplete == false, "Successful insertion must not be flagged incomplete")
+    assert(engine.batchCallCount == 0, "Live insertion must not paste via batch")
+    assert(engine.sessions.first?.stopCount == 1, "Stream session must be stopped exactly once")
+    assert(
+        pasteboard.string(forType: .string) == "ORIGINAL",
+        "Clipboard must be restored after final flush, got '\(pasteboard.string(forType: .string) ?? "nil")'"
+    )
+    assert(coordinator.liveInsertedText.isEmpty && coordinator.liveCommittedText.isEmpty, "Live state must clear after completion")
+}
+
+@MainActor
+private func testLiveInsertionFocusLossPausesAndSavesToHistory() async {
+    let pasteboard = NSPasteboard.withUniqueName()
+    pasteboard.clearContents()
+    pasteboard.setString("ORIGINAL", forType: .string)
+    let frontmost = LockedBox<pid_t?>(100)
+    let recorder = PipelineMockChunkRecorder(stubbedDuration: 3.0)
+    let engine = scriptedLiveEngine()
+    let (coordinator, historyStore, cleanup) = makeInsertionCoordinator(
+        recorder: recorder, engine: engine, pasteboard: pasteboard, frontmost: frontmost
+    )
+    defer { cleanup() }
+
+    var notifiedErrors: [String] = []
+    coordinator.onErrorNotification = { notifiedErrors.append($0) }
+
+    coordinator.startDictation()
+    recorder.pushChunk([0.1])
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.liveInsertedText == "Turn off the" }
+
+    // User switches apps; next commit must not be inserted anywhere.
+    frontmost.withLock { $0 = 200 }
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.liveInsertionPaused }
+    assert(coordinator.liveInsertionPaused, "HUD pause flag must be published")
+    assert(coordinator.liveInsertedText == "Turn off the", "Inserted text must freeze at focus loss")
+    assert(pasteboard.string(forType: .string) == "Turn off the", "Focus-lost delta must not be staged")
+
+    coordinator.stopDictation()
+    await pollUntil { coordinator.state == .idle }
+    assert(coordinator.state == .idle, "Focus-loss finish should complete at .idle, got \(coordinator.state)")
+    assert(pasteboard.string(forType: .string) == "ORIGINAL", "Clipboard must still be restored")
+    assert(engine.batchCallCount == 0, "Remainder must never be batch-pasted into the new frontmost app")
+    assert(historyStore.records.count == 1, "Full text must remain available in history")
+    assert(
+        historyStore.records.first?.text == "Turn off the kitchen lights. Please.",
+        "History must hold the full transcript, got '\(historyStore.records.first?.text ?? "nil")'"
+    )
+    assert(historyStore.records.first?.isIncomplete == true, "Undelivered transcript must be flagged incomplete")
+    assert(notifiedErrors.contains { $0.contains("paused") }, "User must be told insertion paused, got \(notifiedErrors)")
+}
+
+@MainActor
+private func testLiveInsertionStreamErrorRecordsPartialAsIncomplete() async {
+    let pasteboard = NSPasteboard.withUniqueName()
+    pasteboard.clearContents()
+    pasteboard.setString("ORIGINAL", forType: .string)
+    let frontmost = LockedBox<pid_t?>(100)
+    let recorder = PipelineMockChunkRecorder(stubbedDuration: 3.0)
+    let engine = scriptedLiveEngine()
+    engine.errorOnProcessIndex = 2 // third process throws
+    let (coordinator, historyStore, cleanup) = makeInsertionCoordinator(
+        recorder: recorder, engine: engine, pasteboard: pasteboard, frontmost: frontmost
+    )
+    defer { cleanup() }
+
+    coordinator.startDictation()
+    recorder.pushChunk([0.1])
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.liveInsertedText == "Turn off the" }
+    recorder.pushChunk([0.1]) // throws in stream session
+
+    coordinator.stopDictation()
+    await pollUntil {
+        if case .error = coordinator.state { return true }
+        return false
+    }
+    if case .error(let message) = coordinator.state {
+        assert(message.contains("simulated stream failure"), "Error must surface stream failure, got \(message)")
+    } else {
+        assertionFailure("Stream failure with insertion must end in .error, got \(coordinator.state)")
+    }
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    assert(pasteboard.string(forType: .string) == "ORIGINAL", "Clipboard must be restored on failure path")
+    assert(historyStore.records.count == 1, "Partial inserted text must be recorded")
+    assert(historyStore.records.first?.text == "Turn off the", "History must hold only what was inserted, got '\(historyStore.records.first?.text ?? "nil")'")
+    assert(historyStore.records.first?.isIncomplete == true, "Partial delivery must be flagged incomplete")
+    assert(coordinator.lastTranscribedText == "Turn off the")
+    assert(engine.batchCallCount == 0, "No duplicate insertion from any retry")
+}
+
+@MainActor
+private func testLiveInsertionMicroTapInsertsNothing() async {
+    let pasteboard = NSPasteboard.withUniqueName()
+    pasteboard.clearContents()
+    pasteboard.setString("ORIGINAL", forType: .string)
+    let frontmost = LockedBox<pid_t?>(100)
+    let recorder = PipelineMockChunkRecorder(stubbedDuration: 0.1)
+    let engine = scriptedLiveEngine()
+    let (coordinator, historyStore, cleanup) = makeInsertionCoordinator(
+        recorder: recorder, engine: engine, pasteboard: pasteboard, frontmost: frontmost
+    )
+    defer { cleanup() }
+
+    coordinator.startDictation()
+    recorder.pushChunk([0.1])
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.liveInsertedText == "Turn off the" }
+
+    coordinator.stopDictation()
+    assert(coordinator.state == .idle, "Micro-tap must return to .idle synchronously")
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    assert(historyStore.records.isEmpty, "Micro-tap must not record history")
+    assert(coordinator.lastTranscribedText.isEmpty, "Micro-tap must not set transcript")
+    assert(
+        pasteboard.string(forType: .string) == "ORIGINAL",
+        "Micro-tap session cleanup must restore the clipboard, got '\(pasteboard.string(forType: .string) ?? "nil")'"
+    )
+    assert(engine.batchCallCount == 0)
 }
 
 private final class PipelineMockChunkRecorder: ChunkedAudioRecordingService, @unchecked Sendable {
