@@ -52,6 +52,8 @@ public final class WindowManager: ObservableObject {
         window.title = "Kanso Dictate - Settings"
         window.contentView = NSHostingView(rootView: SettingsView(coordinator: activeCoordinator, onHotkeyChanged: { [weak self] trigger in
             self?.hotkeyService?.setTrigger(trigger)
+        }, onTriggerModeChanged: { [weak self] mode in
+            self?.hotkeyService?.setTriggerMode(mode)
         }))
         window.isReleasedWhenClosed = false
         window.makeKeyAndOrderFront(nil)

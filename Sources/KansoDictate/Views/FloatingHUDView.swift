@@ -28,6 +28,11 @@ public struct FloatingHUDView: View {
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.orange)
             }
+            if coordinator.liveSessionNearLimit, coordinator.state == .recording {
+                Text("Max length approaching — stopping soon")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.orange)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
