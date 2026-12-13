@@ -4,6 +4,7 @@ import Foundation
 public enum STTProviderMode: String, Codable, Sendable, CaseIterable {
     case remote
     case local
+    case whistle
     case gemini
     case deepgram
     case cloudflare

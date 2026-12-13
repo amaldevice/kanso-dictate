@@ -1,0 +1,13 @@
+Kanso Dictate includes software from Cactus Compute, Inc. under the
+Apache License, Version 2.0 (full text in CactusCompute-LICENSE.txt):
+
+- Cactus native engine 4.2.2 (macos-arm64 static library, libcactus.a),
+  from Cactus-Compute/cactus. Copyright Cactus Compute, Inc.
+
+- Whistle speech model weights (whistle.cact, 16.9 MB, downloaded on
+  first use from Cactus-Compute/whistle), commit
+  88cb00eeb8928ddbcd410b491584f938ba030b07.
+  Copyright Cactus Compute, Inc.
+
+Licensed under the Apache License, Version 2.0; you may not use these
+files except in compliance with the License.
