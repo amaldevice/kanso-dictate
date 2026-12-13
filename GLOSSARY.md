@@ -11,7 +11,10 @@ The lightweight, native macOS dictation assistant application running in the men
 The minimal end-to-end slice that connects audio recording, transcription (via local or remote engines), and active-window text insertion into a functioning native build.
 
 ### Push-To-Talk (PTT)
-An interaction mode where audio recording activates when a designated hotkey is held down and stops immediately when released, initiating transcription and text insertion.
+An interaction mode where audio recording activates when a designated hotkey is held down and stops immediately when released, initiating transcription and text insertion. The alternative **Toggle** trigger mode (tap to start, tap to stop) shares the same coordinator pipeline; sessions auto-stop after a maximum duration with a near-limit HUD warning.
+
+### Final Polish
+Deterministic, conservative cleanup applied only to batch-path transcripts before paste (horizontal whitespace collapsing, space-before-closing-punctuation removal, standalone "i" → "I", first-letter capitalization). Never applied retroactively to live-inserted text, and never via a network/LLM call.
 
 ### Text Injector
 The system subsystem responsible for pasting transcription results into the frontmost application using `NSPasteboard` and simulated `Cmd+V` keystroke synthesis via `CGEvent`.

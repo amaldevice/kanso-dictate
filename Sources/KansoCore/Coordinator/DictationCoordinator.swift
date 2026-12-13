@@ -44,6 +44,14 @@ public final class DictationCoordinator: ObservableObject {
     /// preview-only + batch paste on release. Driven by preferences.
     public var liveInsertionEnabled: Bool = false
 
+    /// Maximum recording length before the session is force-stopped
+    /// (5 minutes default). A near-limit warning publishes shortly before.
+    public var maxRecordingDuration: TimeInterval = 300
+
+    /// True during the final warning window before the duration cap ends
+    /// the session (HUD shows a "max length approaching" hint).
+    @Published public private(set) var liveSessionNearLimit: Bool = false
+
     /// Chunks emitted by the recorder but not yet transcribed.
     /// Zero when caught up; grows if transcription passes fall behind live
     /// audio (chunks queue unbounded, nothing is dropped, preview just lags).
@@ -66,6 +74,7 @@ public final class DictationCoordinator: ObservableObject {
     private var liveEngine: (any LiveStreamingEngine)?
     private var liveInsertionSession: LiveTextInjectorSession?
     private var liveFocusLost: Bool = false
+    private var recordingWatchdogTask: Task<Void, Never>?
 
     public init(
         recorder: any AudioRecordingService = AudioRecorder(),
@@ -97,16 +106,23 @@ public final class DictationCoordinator: ObservableObject {
     }
 
     /// Sets or switches the active speech-to-text engine dynamically.
-    /// Switching mid-live-dictation cancels the live loop (its session cleanup
-    /// stops the native stream) and discards the preview; the recording
-    /// itself continues and finishes through the batch path on stop.
+    /// Switching to a *different* provider mid-live-dictation cancels the
+    /// live loop (its session cleanup stops the native stream), discards the
+    /// preview, and re-arms the duration watchdog under the new generation.
+    /// Reconfiguration to the same provider (e.g. any Settings save) leaves
+    /// the in-flight session untouched. Recording continues either way and
+    /// finishes through the batch path on stop.
     public func setEngine(_ newEngine: any SpeechToTextEngine) {
-        self.activeEngine = newEngine
-        if liveLoopTask != nil {
+        let identifierChanged = newEngine.identifier != activeEngine.identifier
+        activeEngine = newEngine
+        if liveLoopTask != nil, identifierChanged {
             pipelineGeneration &+= 1
             liveLoopTask?.cancel()
             liveLoopTask = nil
             resetLivePreview()
+            if state == .recording {
+                startRecordingWatchdog(generation: pipelineGeneration)
+            }
         }
     }
 
@@ -238,6 +254,7 @@ public final class DictationCoordinator: ObservableObject {
             try recorder.startRecording()
             state = .recording
             playFeedbackSound(named: "Tink")
+            startRecordingWatchdog(generation: generation)
             if let liveEngine, let chunkStream {
                 self.liveEngine = liveEngine
                 startLiveLoop(engine: liveEngine, stream: chunkStream, generation: generation)
@@ -289,7 +306,32 @@ public final class DictationCoordinator: ObservableObject {
         ))
     }
 
+    /// Arms the recording duration cap: publishes the near-limit warning
+    /// `warningLead` before the cap, then force-stops like a release.
+    /// Generation-guarded and cancelled on every stop/supersede path.
+    private func startRecordingWatchdog(generation: UInt64) {
+        recordingWatchdogTask?.cancel()
+        let cap = maxRecordingDuration
+        guard cap > 0 else { recordingWatchdogTask = nil; return }
+        let warningLead = min(15, cap * 0.25)
+        recordingWatchdogTask = Task { [weak self] in
+            guard let self else { return }
+            try? await Task.sleep(nanoseconds: UInt64(max(0, cap - warningLead) * 1_000_000_000))
+            guard !Task.isCancelled, self.pipelineGeneration == generation, self.state == .recording else { return }
+            self.liveSessionNearLimit = true
+            try? await Task.sleep(nanoseconds: UInt64(warningLead * 1_000_000_000))
+            guard !Task.isCancelled, self.pipelineGeneration == generation, self.state == .recording else { return }
+            self.stopDictation(forceCommit: true)
+        }
+    }
+
+    private func cancelRecordingWatchdog() {
+        recordingWatchdogTask?.cancel()
+        recordingWatchdogTask = nil
+    }
+
     private func resetLivePreview() {
+        liveSessionNearLimit = false
         // Synchronously claim clipboard ownership back before any new cycle
         // or one-shot injection can snapshot a still-staged delta as the
         // user's original clipboard. Scheduled restore is changeCount-guarded.
@@ -379,6 +421,7 @@ public final class DictationCoordinator: ObservableObject {
 
         do {
             let recording = try recorder.stopRecording()
+            cancelRecordingWatchdog()
             guard recording.durationSeconds >= 0.3 || forceCommit else {
                 // Micro-tap guard: abort without error, alert, or STT invocation.
                 // Cancelling the live loop (via invalidatePipeline) discards any
@@ -413,20 +456,25 @@ public final class DictationCoordinator: ObservableObject {
                     )
                     guard !Task.isCancelled, self.pipelineGeneration == generation else { return }
 
-                    self.lastTranscribedText = result.text
+                    // Batch-only deterministic polish (never applied to
+                    // already-inserted live text; see TranscriptPolish).
+                    let polishedText = TranscriptPolish.polish(result.text)
+                    self.lastTranscribedText = polishedText
 
                     let delivered = try await self.deliverTranscript(
-                        result.text,
+                        polishedText,
                         engineIdentifier: result.engineIdentifier,
                         durationSeconds: recording.durationSeconds,
                         generation: generation
                     )
                     guard delivered, !Task.isCancelled, self.pipelineGeneration == generation else { return }
 
+                    self.liveSessionNearLimit = false
                     self.pipelineTask = nil
                     self.state = .idle
                 } catch {
                     guard !Task.isCancelled, self.pipelineGeneration == generation else { return }
+                    self.liveSessionNearLimit = false
                     self.pipelineTask = nil
                     self.state = .error("Transcription/Injection failed: \(error.localizedDescription)")
                 }
@@ -488,14 +536,15 @@ public final class DictationCoordinator: ObservableObject {
                     prompt: nil
                 )
                 guard !Task.isCancelled, self.pipelineGeneration == generation else { return }
-                self.lastTranscribedText = result.text
+                let polishedText = TranscriptPolish.polish(result.text)
+                self.lastTranscribedText = polishedText
                 if let liveError {
                     self.onErrorNotification?(
                         "Live preview failed: \(liveError.localizedDescription). Full transcription was used instead."
                     )
                 }
                 let delivered = try await self.deliverTranscript(
-                    result.text,
+                    polishedText,
                     engineIdentifier: result.engineIdentifier,
                     durationSeconds: recording.durationSeconds,
                     generation: generation
@@ -637,6 +686,7 @@ public final class DictationCoordinator: ObservableObject {
         pipelineTask = nil
         liveLoopTask?.cancel()
         liveLoopTask = nil
+        cancelRecordingWatchdog()
         return pipelineGeneration
     }
 

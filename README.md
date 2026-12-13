@@ -17,6 +17,8 @@ Commercial tools like Wispr Flow and Superwhisper wrap 120MB+ Electron container
 - **Tactile Walkie-Talkie Feel**: Hold `Right Option` to speak, release to immediately transcribe and type into the active cursor position.
 - **Micro-Tap Protection**: Accidental key bumps lasting under 300 milliseconds are discarded cleanly without triggering unnecessary inference calls or system alerts.
 - **Auditory Cues**: Subtle native macOS audio feedback (`Tink` on recording start, `Pop` on completion) confirms state transitions without requiring visual attention.
+- **Optional Tap-to-Toggle Mode**: Switch the trigger from hold to tap-to-toggle in Settings for hands-free, long-form dictation (works with every provider). Debounced against double-taps, auto-stops after 5 minutes with an HUD warning. In toggle mode you can click around while recording — live insertion appends at the current cursor and, if you switch apps, pauses for the rest of the dictation (returning does not dump the backlog; the full text is saved to history). Hold mode remains the recommendation for short messages.
+- **Conservative Batch Polish**: Text pasted from a batch transcription gets deterministic cleanup only (whitespace collapsing, space-before-punctuation removal, standalone "i" → "I", first-letter capitalization). Live-inserted text is never edited after the fact.
 
 ### 2. Dual-Engine Speech-to-Text Architecture
 - **Local On-Device Engine (WhisperKit)**:

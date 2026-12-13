@@ -54,6 +54,7 @@ public final class FloatingHUDController: ObservableObject {
         bindResize(to: coordinator.$liveCommittedText)
         bindResize(to: coordinator.$livePendingText)
         bindResize(to: coordinator.$liveInsertionPaused)
+        bindResize(to: coordinator.$liveSessionNearLimit)
     }
 
     private func bindResize<P: Publisher>(to publisher: P) where P.Failure == Never {

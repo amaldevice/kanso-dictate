@@ -306,6 +306,12 @@ func runCoordinatorPipelineTests() async {
     print("✔ DictationCoordinator live insertion stream-error partial history verified")
     await testLiveInsertionMicroTapInsertsNothing()
     print("✔ DictationCoordinator live insertion micro-tap verified")
+    await testRecordingDurationCapStopsSessionWithWarning()
+    print("✔ DictationCoordinator recording duration cap and warning verified")
+    await testSetEngineSameIdentifierKeepsLiveSession()
+    print("✔ DictationCoordinator same-identifier reconfiguration keeps live session verified")
+    await testBatchTranscriptPolishAppliedBeforePaste()
+    print("✔ DictationCoordinator batch transcript polish verified")
 }
 
 @MainActor
@@ -459,6 +465,84 @@ private func testLiveInsertionStreamErrorRecordsPartialAsIncomplete() async {
     assert(historyStore.records.first?.isIncomplete == true, "Partial delivery must be flagged incomplete")
     assert(coordinator.lastTranscribedText == "Turn off the")
     assert(engine.batchCallCount == 0, "No duplicate insertion from any retry")
+}
+
+@MainActor
+private func testRecordingDurationCapStopsSessionWithWarning() async {
+    let recorder = PipelineMockAudioRecorder(stubbedDuration: 10.0)
+    let engine = ControllableSTTEngine()
+    let (coordinator, historyStore, cleanup) = makeTestCoordinator(recorder: recorder, engine: engine)
+    defer { cleanup() }
+    coordinator.maxRecordingDuration = 0.3
+
+    coordinator.startDictation()
+    assert(coordinator.state == .recording)
+    assert(!coordinator.liveSessionNearLimit, "Warning must not fire immediately")
+
+    // Warning fires before the cap ends the session.
+    await pollUntil { coordinator.liveSessionNearLimit }
+    assert(coordinator.liveSessionNearLimit, "Near-limit warning must publish before the cap")
+    assert(coordinator.state == .recording, "Session continues during the warning window")
+
+    // Cap ends the session exactly like a release (batch transcribe runs).
+    await engine.waitForCall(count: 1)
+    engine.resumeCall(at: 0, with: "capped transcript")
+    await pollUntil { coordinator.state == .idle }
+    assert(coordinator.state == .idle, "Capped session should finish at .idle, got \(coordinator.state)")
+    assert(coordinator.lastTranscribedText == "Capped transcript", "Batch polish applies, got '\(coordinator.lastTranscribedText)'")
+    assert(historyStore.records.count == 1, "Capped dictation must still record history")
+    assert(!coordinator.liveSessionNearLimit, "Warning must clear after the session ends")
+    assert(recorder.stopCount == 1, "Cap must stop the recorder exactly once")
+}
+
+@MainActor
+private func testSetEngineSameIdentifierKeepsLiveSession() async {
+    let recorder = PipelineMockChunkRecorder(stubbedDuration: 2.0)
+    let engine = scriptedLiveEngine()
+    let (coordinator, historyStore, cleanup) = makeLiveTestCoordinator(recorder: recorder, engine: engine)
+    defer { cleanup() }
+
+    coordinator.startDictation()
+    recorder.pushChunk([0.1])
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.liveCommittedText == "Turn off the" }
+
+    // Settings saves recreate the engine instance with the same identifier
+    // (e.g. toggling trigger mode): the live session must be left untouched.
+    let reconfigured = scriptedLiveEngine()
+    coordinator.setEngine(reconfigured)
+    assert(coordinator.state == .recording)
+    assert(coordinator.liveCommittedText == "Turn off the", "Same-provider reconfiguration must keep the preview")
+
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.liveCommittedText == "Turn off the kitchen lights." }
+    assert(engine.sessions.first?.stopCount == 0, "Original session must not be stopped by reconfiguration")
+
+    coordinator.stopDictation()
+    await pollUntil { coordinator.state == .idle }
+    assert(coordinator.state == .idle, "Got \(coordinator.state)")
+    assert(historyStore.records.count == 1, "Exactly one delivery expected")
+    assert(engine.sessions.first?.stopCount == 1, "Session stops exactly once, at release")
+}
+
+@MainActor
+private func testBatchTranscriptPolishAppliedBeforePaste() async {
+    let recorder = PipelineMockAudioRecorder(stubbedDuration: 1.0)
+    let engine = ControllableSTTEngine()
+    let (coordinator, historyStore, cleanup) = makeTestCoordinator(recorder: recorder, engine: engine)
+    defer { cleanup() }
+
+    coordinator.startDictation()
+    coordinator.stopDictation()
+    await engine.waitForCall(count: 1)
+    engine.resumeCall(at: 0, with: "hello  world . i think this works")
+    await pollUntil { coordinator.state == .idle }
+    assert(coordinator.state == .idle, "Got \(coordinator.state)")
+    assert(
+        coordinator.lastTranscribedText == "Hello world. I think this works",
+        "Batch text must be polished before paste/history, got '\(coordinator.lastTranscribedText)'"
+    )
+    assert(historyStore.records.first?.text == "Hello world. I think this works")
 }
 
 @MainActor
@@ -729,7 +813,7 @@ private func testLiveErrorFallsBackToBatch() async {
     coordinator.stopDictation()
     await pollUntil { coordinator.state == .idle }
     assert(coordinator.state == .idle, "Fallback should complete at .idle, got \(coordinator.state)")
-    assert(coordinator.lastTranscribedText == "batch fallback final", "Got '\(coordinator.lastTranscribedText)'")
+    assert(coordinator.lastTranscribedText == "Batch fallback final", "Batch fallback text must be polished, got '\(coordinator.lastTranscribedText)'")
     assert(historyStore.records.count == 1, "Fallback transcript must be recorded once")
     assert(engine.batchCallCount == 1, "Batch fallback must run exactly once")
     assert(coordinator.livePendingText.isEmpty, "Preview must clear after fallback")
@@ -768,6 +852,6 @@ private func testLiveEngineSwitchMidRecordingCancelsPreview() async {
     batchEngine.resumeCall(at: 0, with: "switched engine transcript")
     await pollUntil { coordinator.state == .idle }
     assert(coordinator.state == .idle, "Switched cycle should finish at .idle, got \(coordinator.state)")
-    assert(coordinator.lastTranscribedText == "switched engine transcript")
+    assert(coordinator.lastTranscribedText == "Switched engine transcript", "Batch text must be polished, got '\(coordinator.lastTranscribedText)'")
     assert(historyStore.records.count == 1, "Only the switched delivery may be recorded")
 }

@@ -29,9 +29,11 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var whistleKeywords: String
     @Published public var whistleLiveInsertion: Bool
     @Published public var pttTrigger: PTTTriggerKey
+    @Published public var triggerMode: PTTTriggerMode
     public let permissionCoordinator: PermissionPollingCoordinator
     public var onSettingsChanged: (@MainActor () -> Void)?
     public var onHotkeyChanged: (@MainActor (PTTTriggerKey) -> Void)?
+    public var onTriggerModeChanged: (@MainActor (PTTTriggerMode) -> Void)?
     public init(
         onSettingsChanged: (@MainActor () -> Void)? = nil,
         permissionCoordinator: PermissionPollingCoordinator? = nil
@@ -39,6 +41,7 @@ public final class SettingsViewModel: ObservableObject {
         self.onSettingsChanged = onSettingsChanged
         self.permissionCoordinator = permissionCoordinator ?? PermissionPollingCoordinator()
         self.pttTrigger = PTTTriggerKey.load()
+        self.triggerMode = PTTTriggerMode.load()
         let rawMode = UserDefaults.standard.string(forKey: "stt_provider_mode") ?? STTProviderMode.remote.rawValue
         self.providerMode = STTProviderMode(rawValue: rawMode) ?? .remote
         self.baseURL = UserDefaults.standard.string(forKey: "stt_base_url") ?? "https://api.groq.com/openai/v1"
@@ -124,6 +127,7 @@ public final class SettingsViewModel: ObservableObject {
         UserDefaults.standard.set(whistleKeywords, forKey: "whistle_keywords")
         UserDefaults.standard.set(whistleLiveInsertion, forKey: DictationCoordinator.liveInsertionEnabledDefaultsKey)
         pttTrigger.save()
+        triggerMode.save()
         onSettingsChanged?()
     }
 
@@ -155,7 +159,8 @@ public struct SettingsView: View {
         viewModel: SettingsViewModel? = nil,
         coordinator: DictationCoordinator? = nil,
         onSettingsChanged: (@MainActor () -> Void)? = nil,
-        onHotkeyChanged: (@MainActor (PTTTriggerKey) -> Void)? = nil
+        onHotkeyChanged: (@MainActor (PTTTriggerKey) -> Void)? = nil,
+        onTriggerModeChanged: (@MainActor (PTTTriggerMode) -> Void)? = nil
     ) {
         let vm = viewModel ?? SettingsViewModel()
         if let coordinator = coordinator {
@@ -168,6 +173,9 @@ public struct SettingsView: View {
         }
         if let onHotkeyChanged {
             vm.onHotkeyChanged = onHotkeyChanged
+        }
+        if let onTriggerModeChanged {
+            vm.onTriggerModeChanged = onTriggerModeChanged
         }
         self.viewModel = vm
         self.permissionCoordinator = vm.permissionCoordinator
@@ -320,7 +328,7 @@ public struct SettingsView: View {
                     Toggle("Insert text live into the target app", isOn: $viewModel.whistleLiveInsertion)
                         .onChange(of: viewModel.whistleLiveInsertion) { viewModel.save() }
 
-                    Text("Words appear in the frontmost app as you speak. Only confirmed words are inserted — the unconfirmed tail waits. Each chunk pastes as its own undo unit. If you switch apps mid-dictation, insertion pauses (the full text is saved to history). Apps or fields that reject synthetic paste — including password fields — are not supported. A tap-to-toggle trigger mode is a separate later feature.")
+                    Text("Words appear in the frontmost app as you speak. Only confirmed words are inserted — the unconfirmed tail waits. Each chunk pastes as its own undo unit. If you switch apps mid-dictation, insertion pauses for the rest of that dictation — returning to the original app does not resume or dump the backlog; the full text is saved to history instead. Apps or fields that reject synthetic paste — including password fields — are not supported.")
                         .font(.caption)
                         .foregroundColor(.secondary)
 
@@ -382,7 +390,26 @@ public struct SettingsView: View {
                     viewModel.save()
                     viewModel.onHotkeyChanged?(viewModel.pttTrigger)
                 }
-                Text("Hold the \(viewModel.pttTrigger.displayName) key to record, release to transcribe and paste.")
+                Picker("Trigger Mode:", selection: $viewModel.triggerMode) {
+                    ForEach(PTTTriggerMode.allCases, id: \.self) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .pickerStyle(.menu)
+                .onChange(of: viewModel.triggerMode) {
+                    viewModel.save()
+                    viewModel.onTriggerModeChanged?(viewModel.triggerMode)
+                }
+                if viewModel.triggerMode == .hold {
+                    Text("Hold the \(viewModel.pttTrigger.displayName) key to record, release to transcribe and paste.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else {
+                    Text("Tap the \(viewModel.pttTrigger.displayName) key once to start, again to stop.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                Text("In Toggle mode you can click around while recording: live insertion appends at the current cursor and pauses for the rest of the dictation if you switch apps (no backlog is dumped on return; the full text goes to history). Hold mode remains the recommendation for short messages. Sessions auto-stop after 5 minutes (with a warning first).")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
