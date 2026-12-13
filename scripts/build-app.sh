@@ -15,7 +15,9 @@ BUNDLE_DIR=".build/bin/${APP_NAME}.app"
 IDENTITY="${KANSO_CODESIGN_IDENTITY:-}"
 
 echo "==> Building ${APP_NAME} (${CONFIGURATION})..."
-swift build -c "${CONFIGURATION}"
+# Package only the app product: compiling every product would also build the
+# KansoCoreTests executable, which packaging neither needs nor ships.
+swift build -c "${CONFIGURATION}" --product KansoDictate
 
 BIN_PATH="$(swift build -c "${CONFIGURATION}" --show-bin-path)/KansoDictate"
 
