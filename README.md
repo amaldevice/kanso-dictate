@@ -26,6 +26,12 @@ Commercial tools like Wispr Flow and Superwhisper wrap 120MB+ Electron container
   - 100% private and offline: audio bytes never touch the network.
   - Isolated inside a dedicated background `actor WhisperTranscriptionActor` off the main thread to prevent UI hitches during model loading and tensor evaluation.
   - Automatic model caching in `~/Library/Application Support/KansoDictate/models` (defaults to `openai_whisper-base` for sub-100ms chunk processing).
+- **Local Whistle Engine (16.9 MB)**:
+  - Ultra-light on-device speech model by Cactus Compute — a 16.9 MB download (first use), CPU-only, Apache-2.0 — a fraction of WhisperKit's size with near-instant results on release.
+  - Seven languages: English, German, French, Spanish, Italian, Dutch, and Polish (a model limitation; other languages stay on WhisperKit or a remote provider).
+  - **Live preview**: while holding the trigger, committed words and the still-unconfirmed tail stream into the floating HUD.
+  - **Live insertion (opt-in, off by default)**: committed words paste into the frontmost app as you speak, Wispr Flow-style; your clipboard is restored when you release. Each chunk is its own undo unit, and switching apps mid-dictation pauses insertion (the full text is saved to history instead).
+  - Vocabulary biasing via a keywords list in Settings (names, places, jargon the model should favour).
 - **Remote Cloud Turbo Engine (OpenAI-Compatible + Free-Tier Engines)**:
   - Universal REST client supporting any endpoint implementing `/v1/audio/transcriptions` (Groq, OpenAI, Cloudflare, Ollama, self-hosted vLLM/LocalAI).
   - One-click presets for cheap drop-ins: Mistral Voxtral (`voxtral-mini-latest`), Fireworks AI (Whisper turbo), Together AI (Whisper Large v3).
@@ -77,7 +83,7 @@ Commercial tools like Wispr Flow and Superwhisper wrap 120MB+ Electron container
 │   DictationCoordinator  │ ──(Micro-Tap Guard: Duration >= 0.3s)
 └─────────────────────────┘
           │
-          ├──► Mode = Local  ──► [WhisperKitEngine (ANE CoreML)]
+          ├──► Mode = Local  ──► [WhisperKitEngine / WhistleEngine]
           └──► Mode = Remote ──► [OpenAICompatibleSTTEngine (Groq/OpenAI)]
           │
           ▼ (TranscriptionResult)
@@ -126,33 +132,7 @@ To package a distributable drag-to-Applications DMG instead of a bare `.app` (ba
 
 The DMG step drives Finder to lay out the window, so the terminal needs **Automation → Finder** permission once (System Settings → Privacy & Security → Automation); without it the DMG still builds with a default layout.
 
-### Stable Signing (recommended)
-
-macOS ties privacy grants (Accessibility, Input Monitoring, Microphone) to the app's **code-signing identity**. With ad-hoc signing (the default), every rebuild produces a new identity, so macOS silently revokes all three permissions after each reinstall — the System Settings toggle still shows ON while the app reports "Not Granted". Sign with a stable certificate so grants survive rebuilds:
-
-1. **One-time**: open Keychain Access → Certificate Assistant → **Create Certificate…**
-   - Name: e.g. `Kanso Dictate Dev Signing`
-   - Identity Type: *Self-Signed Root*, Certificate Type: *Code Signing*
-2. **Build with the identity**:
-   ```bash
-   KANSO_CODESIGN_IDENTITY="Kanso Dictate Dev Signing" ./scripts/build-app.sh release
-   ```
-   A Developer ID certificate works identically if you have one. Set `KANSO_CODESIGN_KEYCHAIN` to an explicit keychain path when the identity does not live in your login keychain (CI, temp keychains).
-3. **Verify** the identity is stable (must show `certificate leaf`, not `cdhash`):
-   ```bash
-   codesign -d -r- "/Applications/Kanso Dictate.app"
-   # designated => identifier "com.amaldevice.KansoDictate" and certificate leaf = H"…"
-   ```
-
-### App Icon
-
-The Dock/Finder icon is built from the design source art in `docs/assets/` (the source ships with a glow that escapes the tile; the pipeline masks it to a clean rounded square). To regenerate after updating the art:
-
-```bash
-swift scripts/make-icon.swift docs/assets/kanso-dictate-icon-simplified.png Sources/KansoDictate/Resources/AppIcon.icns
-```
-
----
+> Building from source is covered above; for stable signing, the app-icon pipeline, tests, git hooks, and the full project structure, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## How to Dictate
 
@@ -191,99 +171,11 @@ tccutil reset Microphone com.amaldevice.KansoDictate
 
 ---
 
-## Command-Line Verification & Diagnostic Suite
-
-Kanso Dictate includes a built-in CLI diagnostic harness to test subsystems directly in your terminal:
-
-```bash
-# 1. Run full 23-assertion deterministic test suite (< 0.5s)
-swift run KansoCoreTests
-
-# 2. Test microphone hardware capture and peak/RMS volume (3-second sample)
-swift run KansoDictate --test-mic
-
-# 3. Test remote STT transcription against Groq or OpenAI
-swift run KansoDictate --test-remote <YOUR_GROQ_OR_OPENAI_API_KEY>
-
-# 3b. Test any free-tier engine key (gemini|deepgram|cloudflare|assemblyai|speechmatics|revai|elevenlabs; cloudflare takes "<accountId>:<apiToken>")
-swift run KansoDictate --test-engine gemini <YOUR_GEMINI_API_KEY>
-
-# 4. Test synthetic text injection and clipboard restoration into active window
-swift run KansoDictate --test-inject "Hello from Kanso Dictate!"
-```
-
 ---
 
-## Git Hooks (optional, recommended)
+## Documentation for Contributors
 
-The repo ships local guardrails in `.githooks/` (same pattern as Morrow). Enable them once per clone:
-
-```bash
-git config core.hooksPath .githooks
-```
-
-- **pre-commit** → `scripts/ci/verify-local.sh`: fast (<5s) checks on staged files — unresolved conflict markers, oversized files (>5MB), and forbidden artifacts (Whistle `.cact` weights are downloaded at runtime, never committed; `.dmg`/`.app` are build outputs).
-- **pre-push** → mirrors CI: `swift build --build-tests`, then runs the full `KansoCoreTests` suite. Skips with a notice when `swift` is unavailable.
-
----
-
-## Project Structure
-
-```text
-kanso-dictate/
-├── Package.swift                               # Dual-target Swift 6 package definition
-├── .githooks/
-│   ├── pre-commit                              # Fast staged-file guard (delegates to scripts/ci)
-│   └── pre-push                                # CI-mirroring build + test gate
-├── scripts/
-│   ├── ci/verify-local.sh                      # Pre-commit checks (single source of truth)
-│   ├── build-app.sh                            # Automated .app packager with codesign
-│   ├── build-dmg.sh                            # Drag-to-Applications DMG packager
-│   └── make-icon.swift                         # Art → masked .icns icon pipeline
-├── Sources/
-│   ├── KansoCore/                              # Core domain & infrastructure library
-│   │   ├── Audio/
-│   │   │   ├── AudioRecorder.swift             # AVAudioEngine downsampler (16kHz mono)
-│   │   │   └── WAVWriter.swift                 # In-memory 44-byte RIFF/WAV encoder
-│   │   ├── Coordinator/
-│   │   │   └── DictationCoordinator.swift      # Pipeline state machine (@MainActor)
-│   │   ├── Engines/
-│   │   │   ├── OpenAICompatibleSTTEngine.swift # Remote REST multipart STT client
-│   │   │   └── WhisperKitEngine.swift          # Local Apple Neural Engine CoreML engine
-│   │   ├── Hotkey/
-│   │   │   └── EventTapManager.swift           # CGEventTap Right Option PTT listener
-│   │   ├── Injection/
-│   │   │   └── TextInjector.swift              # Transient pasteboard & synthetic Cmd+V
-│   │   ├── Models/
-│   │   │   ├── STTProviderMode.swift           # Domain enum (.local vs .remote)
-│   │   │   └── TranscriptionResult.swift       # Result model
-│   │   ├── Protocols/
-│   │   │   ├── AudioRecordingService.swift     # Audio recorder interface seam
-│   │   │   └── SpeechToTextEngine.swift        # Polymorphic STT engine seam
-│   │   └── Storage/
-│   │       └── HistoryStore.swift              # Thread-safe JSON history persistence
-│   └── KansoDictate/                           # Executable macOS Menu Bar application
-│       ├── App/
-│       │   └── KansoDictateApp.swift           # SwiftUI MenuBarExtra entry point
-│       ├── Views/
-│       │   ├── HistoryView.swift               # Reverse-chronological history window
-│       │   └── SettingsView.swift              # Preferences & permission manager
-│       ├── Resources/
-│       │   ├── Info.plist                      # LSUIElement = true & mic descriptions
-│       │   └── KansoDictate.entitlements       # Audio input & network entitlements
-│       └── main.swift                          # CLI dispatcher & app runner
-├── Tests/
-│   └── KansoCoreTests/
-│       └── main.swift                          # 23 end-to-end and unit test suites
-└── docs/
-    ├── clone-implementation-plan.md            # Architecture roadmap & planning
-    ├── wispr-flow-analysis.md                  # Complete Wispr Flow reverse engineering dossier
-    └── research/                               # Primary-source research reports
-        ├── cgeventtap-ptt.md                   # CGEventTap & TCC permission findings
-        └── whisperkit-integration.md           # WhisperKit ANE integration findings
-```
-
----
+Development details — building with stable signing, the command-line diagnostic/test suite, git hooks, and the full project structure — live in [CONTRIBUTING.md](CONTRIBUTING.md). The README itself covers features, configuration, and day-to-day usage.
 
 ## License
 
