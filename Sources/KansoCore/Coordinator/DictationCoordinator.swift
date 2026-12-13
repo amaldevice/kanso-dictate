@@ -22,6 +22,20 @@ public final class DictationCoordinator: ObservableObject {
     }
     @Published public private(set) var lastTranscribedText: String = ""
 
+    /// Live preview text while a streaming dictation is in flight.
+    /// `liveCommittedText` only ever grows (append-only deltas);
+    /// `livePendingText` is the unconfirmed tail and may be revised.
+    @Published public private(set) var liveCommittedText: String = ""
+    @Published public private(set) var livePendingText: String = ""
+
+    /// Chunks emitted by the recorder but not yet transcribed.
+    /// Zero when caught up; grows if transcription passes fall behind live
+    /// audio (chunks queue unbounded, nothing is dropped, preview just lags).
+    public var liveChunkLag: Int {
+        guard liveEngine != nil, let chunked = recorder as? any ChunkedAudioRecordingService else { return 0 }
+        return max(0, chunked.emittedChunkCount - liveProcessedChunkCount)
+    }
+
     public var onErrorNotification: (@MainActor (String) -> Void)?
     public let recorder: any AudioRecordingService
     public let injector: TextInjector
@@ -29,6 +43,10 @@ public final class DictationCoordinator: ObservableObject {
     @Published public var activeEngine: any SpeechToTextEngine
     private var pipelineGeneration: UInt64 = 0
     private var pipelineTask: Task<Void, Never>?
+    private var liveLoopTask: Task<Void, Never>?
+    private var liveLoopError: Error?
+    private var liveProcessedChunkCount: Int = 0
+    private var liveEngine: (any LiveStreamingEngine)?
 
     public init(
         recorder: any AudioRecordingService = AudioRecorder(),
@@ -54,8 +72,17 @@ public final class DictationCoordinator: ObservableObject {
     }
 
     /// Sets or switches the active speech-to-text engine dynamically.
+    /// Switching mid-live-dictation cancels the live loop (its session cleanup
+    /// stops the native stream) and discards the preview; the recording
+    /// itself continues and finishes through the batch path on stop.
     public func setEngine(_ newEngine: any SpeechToTextEngine) {
         self.activeEngine = newEngine
+        if liveLoopTask != nil {
+            pipelineGeneration &+= 1
+            liveLoopTask?.cancel()
+            liveLoopTask = nil
+            resetLivePreview()
+        }
     }
 
     /// Factory method building an engine according to user preferences in `UserDefaults`.
@@ -163,20 +190,91 @@ public final class DictationCoordinator: ObservableObject {
         setEngine(Self.makeEngineFromPreferences(defaults: defaults))
     }
 
-    /// Starts audio recording for dictation.
+    /// Starts audio recording for dictation. When the active engine streams
+    /// live and the recorder can emit chunks, a live preview session starts
+    /// alongside recording; otherwise behaviour is exactly the batch path.
     public func startDictation() {
         guard state != .recording else { return }
-        invalidatePipeline()
+        let generation = invalidatePipeline()
+        resetLivePreview()
 
         if recorder.isRecording {
             _ = try? recorder.stopRecording()
         }
+
+        let liveEngine = activeEngine as? any LiveStreamingEngine
+        let chunkRecorder = recorder as? any ChunkedAudioRecordingService
+        let chunkStream = (liveEngine != nil && chunkRecorder != nil)
+            ? chunkRecorder?.makeChunkStream(chunkSize: 16_000)
+            : nil
+
         do {
             try recorder.startRecording()
             state = .recording
             playFeedbackSound(named: "Tink")
+            if let liveEngine, let chunkStream {
+                self.liveEngine = liveEngine
+                startLiveLoop(engine: liveEngine, stream: chunkStream, generation: generation)
+            }
         } catch {
             state = .error("Failed to start recording: \(error.localizedDescription)")
+        }
+    }
+
+    /// Joins a committed delta onto accumulated committed text with a single
+    /// separating space, unless either side already carries whitespace.
+    static func joinedTranscript(_ existing: String, _ delta: String) -> String {
+        guard !delta.isEmpty else { return existing }
+        guard !existing.isEmpty else { return delta }
+        let needsSpace = !(existing.last?.isWhitespace ?? false) && !(delta.first?.isWhitespace ?? false)
+        return needsSpace ? existing + " " + delta : existing + delta
+    }
+
+    private func resetLivePreview() {
+        liveCommittedText = ""
+        livePendingText = ""
+        liveLoopError = nil
+        liveProcessedChunkCount = 0
+        liveEngine = nil
+    }
+
+    /// Consumes recorder chunks for the whole recording, publishing preview
+    /// text as committed deltas arrive. Ends when the chunk stream finishes
+    /// (recorder stopped) or the pipeline is superseded; always stops the
+    /// native session exactly once so its state cannot leak into the next one.
+    private func startLiveLoop(
+        engine: any LiveStreamingEngine,
+        stream: AsyncStream<[Float]>,
+        generation: UInt64
+    ) {
+        liveLoopTask = Task { [weak self] in
+            guard let self else { return }
+            var session: (any LiveStreamSession)?
+            do {
+                let started = try await engine.makeLiveStreamSession(language: nil)
+                session = started
+                for await chunk in stream {
+                    if Task.isCancelled || self.pipelineGeneration != generation { break }
+                    let step = try await started.process(chunk: chunk)
+                    guard !Task.isCancelled, self.pipelineGeneration == generation else { break }
+                    self.liveCommittedText = Self.joinedTranscript(self.liveCommittedText, step.committedDelta)
+                    self.livePendingText = step.pendingText
+                    self.liveProcessedChunkCount += 1
+                }
+            } catch {
+                if self.pipelineGeneration == generation {
+                    self.liveLoopError = error
+                }
+            }
+            if let session {
+                do {
+                    _ = try await session.stop()
+                } catch {
+                    if self.pipelineGeneration == generation, self.liveLoopError == nil {
+                        self.liveLoopError = error
+                    }
+                }
+            }
         }
     }
 
@@ -187,14 +285,26 @@ public final class DictationCoordinator: ObservableObject {
         do {
             let recording = try recorder.stopRecording()
             guard recording.durationSeconds >= 0.3 || forceCommit else {
-                // Micro-tap guard: abort without error, alert, or STT invocation
+                // Micro-tap guard: abort without error, alert, or STT invocation.
+                // Cancelling the live loop (via invalidatePipeline) discards any
+                // preview; its session cleanup stops the native stream session.
                 invalidatePipeline()
+                resetLivePreview()
                 state = .idle
                 return
             }
 
             playFeedbackSound(named: "Pop")
             state = .transcribing
+
+            if liveLoopTask != nil {
+                // Live path: the loop keeps the current generation (no
+                // invalidate, which would cancel it before it drains) and the
+                // finish task awaits its final flush.
+                finishLiveDictation(recording: recording, generation: pipelineGeneration)
+                return
+            }
+
             let generation = invalidatePipeline()
             let engine = activeEngine
 
@@ -210,19 +320,13 @@ public final class DictationCoordinator: ObservableObject {
 
                     self.lastTranscribedText = result.text
 
-                    if !result.text.isEmpty {
-                        self.state = .inserting
-                        try await self.injector.inject(text: result.text)
-                        guard !Task.isCancelled, self.pipelineGeneration == generation else { return }
-
-                        let record = HistoryRecord(
-                            text: result.text,
-                            durationSeconds: recording.durationSeconds,
-                            engineIdentifier: result.engineIdentifier,
-                            timestamp: Date()
-                        )
-                        self.historyStore.addRecord(record)
-                    }
+                    let delivered = try await self.deliverTranscript(
+                        result.text,
+                        engineIdentifier: result.engineIdentifier,
+                        durationSeconds: recording.durationSeconds,
+                        generation: generation
+                    )
+                    guard delivered, !Task.isCancelled, self.pipelineGeneration == generation else { return }
 
                     self.pipelineTask = nil
                     self.state = .idle
@@ -234,7 +338,84 @@ public final class DictationCoordinator: ObservableObject {
             }
         } catch {
             invalidatePipeline()
+            resetLivePreview()
             state = .error("Failed to stop recording: \(error.localizedDescription)")
+        }
+    }
+
+    /// Shared delivery tail for batch and live-finalized dictations: inject
+    /// the text and record history, generation-guarded. Returns false when
+    /// superseded mid-delivery (the new cycle owns coordinator state then).
+    private func deliverTranscript(
+        _ text: String,
+        engineIdentifier: String,
+        durationSeconds: Double,
+        generation: UInt64
+    ) async throws -> Bool {
+        guard !text.isEmpty else { return true }
+        state = .inserting
+        try await injector.inject(text: text)
+        guard !Task.isCancelled, pipelineGeneration == generation else { return false }
+        historyStore.addRecord(HistoryRecord(
+            text: text,
+            durationSeconds: durationSeconds,
+            engineIdentifier: engineIdentifier,
+            timestamp: Date()
+        ))
+        return true
+    }
+
+    /// Finalizes a live-preview dictation after recording stops: waits for the
+    /// consumption loop to drain and flush (preview freezes on the live-final
+    /// text), then — per #42's locked scope — pastes the **batch** transcript
+    /// of the same audio, never the live text directly. A failed stream
+    /// session surfaces via `onErrorNotification` when batch delivery succeeds.
+    private func finishLiveDictation(recording: AudioRecording, generation: UInt64) {
+        let engine = activeEngine
+        let loopTask = liveLoopTask
+        pipelineTask = Task { [weak self] in
+            guard let self else { return }
+            await loopTask?.value
+            guard !Task.isCancelled, self.pipelineGeneration == generation else { return }
+            let liveError = self.liveLoopError
+            do {
+                let result = try await engine.transcribe(
+                    audioData: recording.wavData,
+                    language: nil,
+                    prompt: nil
+                )
+                guard !Task.isCancelled, self.pipelineGeneration == generation else { return }
+                self.lastTranscribedText = result.text
+                if let liveError {
+                    self.onErrorNotification?(
+                        "Live preview failed: \(liveError.localizedDescription). Full transcription was used instead."
+                    )
+                }
+                let delivered = try await self.deliverTranscript(
+                    result.text,
+                    engineIdentifier: result.engineIdentifier,
+                    durationSeconds: recording.durationSeconds,
+                    generation: generation
+                )
+                guard delivered, !Task.isCancelled, self.pipelineGeneration == generation else { return }
+                self.liveLoopTask = nil
+                self.resetLivePreview()
+                self.pipelineTask = nil
+                self.state = .idle
+            } catch {
+                guard !Task.isCancelled, self.pipelineGeneration == generation else { return }
+                self.liveLoopTask = nil
+                self.resetLivePreview()
+                self.pipelineTask = nil
+                let message: String
+                if let liveError {
+                    message = "Live transcription failed: \(liveError.localizedDescription). "
+                        + "Batch transcription also failed: \(error.localizedDescription)"
+                } else {
+                    message = "Transcription/Injection failed: \(error.localizedDescription)"
+                }
+                self.state = .error(message)
+            }
         }
     }
 
@@ -243,6 +424,8 @@ public final class DictationCoordinator: ObservableObject {
         pipelineGeneration &+= 1
         pipelineTask?.cancel()
         pipelineTask = nil
+        liveLoopTask?.cancel()
+        liveLoopTask = nil
         return pipelineGeneration
     }
 

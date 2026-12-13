@@ -13,6 +13,125 @@ func runWhistleEngineTests() async throws {
     print("✔ Whistle actor lifecycle, coalescing, and engine forwarding verified")
     try await testWhistleModelDownloader()
     print("✔ Whistle model downloader verification verified")
+    try testWhistleStreamOutputParsing()
+    try await testWhistleStreamSessionLifecycle()
+    print("✔ Whistle stream output parsing and session lifecycle verified")
+}
+
+private final class MockWhistleStreamSession: LiveStreamSession, @unchecked Sendable {
+    private let lock = NSLock()
+    private var steps: [LiveStreamStep]
+    private let finalStep: LiveStreamStep
+    private var _processCount = 0
+    private var _stopCount = 0
+
+    init(steps: [LiveStreamStep], finalStep: LiveStreamStep) {
+        self.steps = steps
+        self.finalStep = finalStep
+    }
+
+    var processCount: Int { lock.withLock { _processCount } }
+    var stopCount: Int { lock.withLock { _stopCount } }
+
+    func process(chunk: [Float]) async throws -> LiveStreamStep {
+        lock.withLock {
+            _processCount += 1
+            if steps.isEmpty { return LiveStreamStep(committedDelta: "", pendingText: "", language: "en") }
+            return steps.removeFirst()
+        }
+    }
+
+    func stop() async throws -> LiveStreamStep {
+        lock.withLock { _stopCount += 1 }
+        return finalStep
+    }
+}
+
+private func testWhistleStreamOutputParsing() throws {
+    let json = """
+    {"text":"Turn off the","words":[{"word":"Turn","start":0.0,"end":0.24,"probability":0.881}], \
+    "pending":"kitchen lights","language":"en","received":2.00,"pass_ms":28.2}
+    """
+    let output = try WhistleStreamOutput.parse(json)
+    assert(output.text == "Turn off the", "Got \(output.text)")
+    assert(output.pending == "kitchen lights", "Got \(String(describing: output.pending))")
+    assert(output.language == "en")
+    let step = output.step
+    assert(step.committedDelta == "Turn off the")
+    assert(step.pendingText == "kitchen lights")
+    assert(step.language == "en")
+
+    // Missing pending (final stop payload shape) maps to empty pending text.
+    let stopped = try WhistleStreamOutput.parse(#"{"text":"cancer.","pending":"","language":"en"}"#)
+    assert(stopped.step.pendingText.isEmpty)
+    assert(stopped.step.committedDelta == "cancer.")
+
+    // Empty native buffer surfaces the engine's last-error message.
+    do {
+        _ = try WhistleStreamOutput.decodeNativeStreamBuffer([0], lastErrorMessage: "stream exploded")
+        assertionFailure("Expected nativeError for empty stream buffer")
+    } catch WhistleTranscriberError.nativeError(let message) {
+        assert(message == "stream exploded", "Got \(message)")
+    }
+}
+
+private func testWhistleStreamSessionLifecycle() async throws {
+    let scripted: [LiveStreamStep] = [
+        LiveStreamStep(committedDelta: "", pendingText: "Turn off the kitchen.", language: "en"),
+        LiveStreamStep(committedDelta: "Turn off the", pendingText: "kitchen lights", language: "en"),
+        LiveStreamStep(committedDelta: "kitchen lights.", pendingText: "", language: "en"),
+    ]
+    let final = LiveStreamStep(committedDelta: " Please.", pendingText: "", language: "en")
+    let runtime = MockWhistleRuntime(text: "unused batch")
+    runtime.streamSteps = scripted
+    runtime.streamFinalStep = final
+    let actor = WhistleTranscriptionActor { _ in runtime }
+    try await actor.initialize(config: WhistleConfig())
+
+    // Session 1: scripted deltas, then final flush on stop.
+    let session1 = try await actor.makeStreamSession(language: "en", keywords: ["Kanso"])
+    var committed = ""
+    for (index, expected) in scripted.enumerated() {
+        let step = try await session1.process(chunk: [Float](repeating: 0.1, count: 16_000))
+        committed += step.committedDelta
+        assert(step == expected, "Step \(index) mismatch: \(step) != \(expected)")
+        assert(runtime.sessionsCreated == 1)
+    }
+    assert(committed == "Turn off thekitchen lights.", "Deltas must concatenate append-only, got \(committed)")
+    let flushed = try await session1.stop()
+    assert(flushed == final, "Stop must flush the final delta, got \(flushed)")
+    assert(runtime.sessions.first?.stopCount == 1)
+
+    // Stopping again is idempotent (empty step, no second native stop), and
+    // processing through the stopped handle throws instead of corrupting state.
+    let again = try await session1.stop()
+    assert(again.committedDelta.isEmpty, "Second stop must be an empty step, got \(again)")
+    assert(runtime.sessions.first?.stopCount == 1, "Second stop must not reach the native session")
+    do {
+        _ = try await session1.process(chunk: [0.1])
+        assertionFailure("Expected .notInitialized when processing a stopped session")
+    } catch let error as WhistleTranscriberError {
+        assert(error == .notInitialized, "Got \(error)")
+    }
+
+    // Session 2 is fully isolated: fresh scripted session replays from the start.
+    let session2 = try await actor.makeStreamSession(language: nil, keywords: [])
+    assert(runtime.sessionsCreated == 2, "Second session must create a fresh native session")
+    let replayed = try await session2.process(chunk: [0.1])
+    assert(replayed == scripted[0], "Session 2 must not inherit session 1 state: \(replayed)")
+    _ = try await session2.stop()
+
+    // Beginning a new session supersedes (stops) the previous active one.
+    let session3 = try await actor.makeStreamSession(language: nil, keywords: [])
+    let session4 = try await actor.makeStreamSession(language: nil, keywords: [])
+    assert(runtime.sessions.count == 4 && runtime.sessions[2].stopCount == 1, "Superseded session must be stopped")
+    do {
+        _ = try await session3.process(chunk: [0.1])
+        assertionFailure("Stale handle must throw instead of reaching the native session")
+    } catch let error as WhistleTranscriberError {
+        assert(error == .notInitialized, "Got \(error)")
+    }
+    _ = try await session4.stop()
 }
 
 private func testWhistleModelDownloader() async throws {
@@ -157,6 +276,19 @@ private final class MockWhistleRuntime: WhistleRuntime, @unchecked Sendable {
     var transcribeCount: Int { lock.withLock { _transcribeCount } }
     var lastLanguage: String? { lock.withLock { _lastLanguage } }
     var lastKeywords: [String] { lock.withLock { _lastKeywords } }
+
+    // Stream-session scripting for actor lifecycle tests.
+    var streamSteps: [LiveStreamStep] = []
+    var streamFinalStep = LiveStreamStep(committedDelta: "", pendingText: "", language: nil)
+    private var _sessions: [MockWhistleStreamSession] = []
+    var sessions: [MockWhistleStreamSession] { lock.withLock { _sessions } }
+    var sessionsCreated: Int { sessions.count }
+
+    func makeStreamSession(language: String?, keywords: [String]) async throws -> any LiveStreamSession {
+        let session = MockWhistleStreamSession(steps: streamSteps, finalStep: streamFinalStep)
+        lock.withLock { _sessions.append(session) }
+        return session
+    }
 
     func transcribe(
         audioSamples: [Float],

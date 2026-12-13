@@ -104,7 +104,7 @@ private final class MockAudioCaptureEngine: AudioCaptureEngine, @unchecked Senda
     }
 }
 
-func runAudioRecorderStateTests() {
+func runAudioRecorderStateTests() async {
     // Slice 1: Initial state is .idle and stopRecording when idle throws .notRecording
     do {
         let engine = MockAudioCaptureEngine()
@@ -344,4 +344,44 @@ func runAudioRecorderStateTests() {
         assertionFailure("Unexpected error in Slice 4b: \(error)")
     }
     print("✔ AudioRecorder start/stop state invariants and deinit cleanup verified")
+
+    // Slice 5: Chunk stream emits fixed-size chunks during recording and flushes the remainder on stop
+    do {
+        let engine = MockAudioCaptureEngine()
+        let recorder = AudioRecorder(engine: engine)
+        let stream = recorder.makeChunkStream(chunkSize: 4)
+        let collector = Task { () -> [[Float]] in
+            var chunks: [[Float]] = []
+            for await chunk in stream { chunks.append(chunk) }
+            return chunks
+        }
+
+        try recorder.startRecording()
+        engine.emitBuffer(samples: [1, 2, 3])          // partial: no emit yet
+        engine.emitBuffer(samples: [4, 5, 6, 7, 8])    // completes [1,2,3,4] and [5,6,7,8]
+        engine.emitBuffer(samples: [9, 9])             // partial remainder
+        let recording = try recorder.stopRecording()   // must flush [9,9] then finish
+
+        let chunks = await collector.value
+        assert(chunks == [[1, 2, 3, 4], [5, 6, 7, 8], [9, 9]], "Chunk stream mismatch: \(chunks)")
+        assert(
+            recording.samples == [1, 2, 3, 4, 5, 6, 7, 8, 9, 9],
+            "Batch sample buffer must be unaffected by chunking, got \(recording.samples)"
+        )
+
+        // Second session: fresh stream finishes empty — no stale chunks leak across sessions.
+        let stream2 = recorder.makeChunkStream(chunkSize: 4)
+        let collector2 = Task { () -> [[Float]] in
+            var chunks: [[Float]] = []
+            for await chunk in stream2 { chunks.append(chunk) }
+            return chunks
+        }
+        try recorder.startRecording()
+        _ = try recorder.stopRecording()
+        let chunks2 = await collector2.value
+        assert(chunks2.isEmpty, "Stale chunks leaked into second session: \(chunks2)")
+    } catch {
+        assertionFailure("Unexpected error in Slice 5: \(error)")
+    }
+    print("✔ AudioRecorder chunk stream emission, flush, and session isolation verified")
 }

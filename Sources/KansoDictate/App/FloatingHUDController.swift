@@ -49,6 +49,33 @@ public final class FloatingHUDController: ObservableObject {
                 self?.handleEvent(.dictationStateChanged(state))
             }
             .store(in: &cancellables)
+
+        // Live preview text changes the fitting size; grow/shrink the panel.
+        coordinator.$liveCommittedText
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] (_: String) in
+                guard let self else { return }
+                self.schedulePanelResize()
+            }
+            .store(in: &cancellables)
+        coordinator.$livePendingText
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] (_: String) in
+                guard let self else { return }
+                self.schedulePanelResize()
+            }
+            .store(in: &cancellables)
+    }
+
+    private func schedulePanelResize() {
+        // Skip during fade-out (alpha animating to 0): resizing then would
+        // shrink the pill mid-fade. Recording keeps alpha at 1.
+        guard let panel, panel.isVisible, panel.alphaValue > 0.5 else { return }
+        repositionPanel()
+        // SwiftUI fitting size settles after the view update; resize again next tick.
+        DispatchQueue.main.async { [weak self] in
+            self?.repositionPanel()
+        }
     }
 
     private func handleEvent(_ event: HUDPresentationEvent) {
@@ -112,8 +139,11 @@ public final class FloatingHUDController: ObservableObject {
     private func repositionPanel() {
         guard let panel = panel, let screen = NSScreen.main else { return }
         let screenRect = screen.visibleFrame
-        let panelWidth: CGFloat = 200
-        let panelHeight: CGFloat = 46
+        // Fit the SwiftUI content (icon row, plus live preview text when
+        // streaming), clamped to a sensible pill size.
+        let fitting = panel.contentView?.fittingSize ?? NSSize(width: 200, height: 46)
+        let panelWidth = min(max(fitting.width, 200), 440)
+        let panelHeight = min(max(fitting.height, 46), 240)
 
         let x = screenRect.origin.x + (screenRect.width - panelWidth) / 2.0
         let y = screenRect.origin.y + 80 // Position 80pt above dock/bottom

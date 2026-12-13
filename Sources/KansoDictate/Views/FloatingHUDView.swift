@@ -10,9 +10,19 @@ public struct FloatingHUDView: View {
     }
 
     public var body: some View {
-        HStack(spacing: 12) {
-            statusIcon
-            statusLabel
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                statusIcon
+                statusLabel
+            }
+            if let preview = livePreviewText {
+                preview
+                    .font(.system(size: 13))
+                    .lineLimit(4)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: 380, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -26,6 +36,28 @@ public struct FloatingHUDView: View {
             Capsule()
                 .stroke(Color.white.opacity(0.2), lineWidth: 1)
         )
+    }
+
+    /// Live streaming preview: committed words in primary styling, the
+    /// unconfirmed pending tail dimmed/italic. Visible while recording and
+    /// while the final flush settles on release.
+    private var livePreviewText: Text? {
+        let committed = coordinator.liveCommittedText
+        let pending = coordinator.livePendingText
+        guard !committed.isEmpty || !pending.isEmpty else { return nil }
+        guard coordinator.state == .recording || coordinator.state == .transcribing else { return nil }
+        let separator: String = {
+            guard !committed.isEmpty, !pending.isEmpty,
+                  !(committed.last?.isWhitespace ?? false),
+                  !(pending.first?.isWhitespace ?? false)
+            else { return "" }
+            return " "
+        }()
+        var text = Text(committed + separator).foregroundColor(.primary)
+        if !pending.isEmpty {
+            text = text + Text(pending).foregroundColor(.secondary).italic()
+        }
+        return text
     }
 
     @ViewBuilder

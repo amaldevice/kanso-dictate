@@ -110,6 +110,19 @@ public struct WhistleConfig: Sendable, Equatable {
     }
 }
 
+/// Shared NUL-terminated native-buffer decoding for batch and stream output.
+/// An empty/whitespace buffer surfaces the engine's last-error message.
+enum WhistleNativeBufferDecoder {
+    static func string(from buffer: [CChar], lastErrorMessage: String) throws -> String {
+        let bytes = buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
+        let json = String(decoding: bytes, as: UTF8.self)
+        guard !json.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw WhistleTranscriberError.nativeError(lastErrorMessage)
+        }
+        return json
+    }
+}
+
 /// Parsed JSON output of one Whistle transcription pass.
 public struct WhistleTranscriptionOutput: Decodable, Sendable, Equatable {
     public struct WordTimestamp: Decodable, Sendable, Equatable {
@@ -152,12 +165,7 @@ public struct WhistleTranscriptionOutput: Decodable, Sendable, Equatable {
         _ buffer: [CChar],
         lastErrorMessage: String
     ) throws -> WhistleTranscriptionOutput {
-        let bytes = buffer.prefix(while: { $0 != 0 }).map { UInt8(bitPattern: $0) }
-        let json = String(decoding: bytes, as: UTF8.self)
-        guard !json.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw WhistleTranscriberError.nativeError(lastErrorMessage)
-        }
-        return try parse(json)
+        try parse(WhistleNativeBufferDecoder.string(from: buffer, lastErrorMessage: lastErrorMessage))
     }
 
     public init(
@@ -175,6 +183,62 @@ public struct WhistleTranscriptionOutput: Decodable, Sendable, Equatable {
     }
 }
 
+/// One streaming pass result: newly **committed** words (append-only, never
+/// revised), the not-yet-confirmed tail, and the detected language.
+public struct LiveStreamStep: Sendable, Equatable {
+    public let committedDelta: String
+    public let pendingText: String
+    public let language: String?
+
+    public init(committedDelta: String, pendingText: String, language: String? = nil) {
+        self.committedDelta = committedDelta
+        self.pendingText = pendingText
+        self.language = language
+    }
+
+    public static let empty = LiveStreamStep(committedDelta: "", pendingText: "", language: nil)
+}
+
+/// A live transcription session: feed ~1 s chunks, get committed deltas.
+/// `stop()` flushes the pending tail and ends the session (idempotent).
+public protocol LiveStreamSession: Sendable {
+    func process(chunk: [Float]) async throws -> LiveStreamStep
+    func stop() async throws -> LiveStreamStep
+}
+
+/// Capability protocol for engines that can stream during recording.
+/// Kept separate from `SpeechToTextEngine` so batch engines are untouched.
+public protocol LiveStreamingEngine: SpeechToTextEngine {
+    func makeLiveStreamSession(language: String?) async throws -> any LiveStreamSession
+}
+
+/// Parsed JSON output of one Whistle streaming pass.
+public struct WhistleStreamOutput: Decodable, Sendable, Equatable {
+    public let text: String
+    public let pending: String?
+    public let language: String?
+    public let words: [WhistleTranscriptionOutput.WordTimestamp]?
+
+    public var step: LiveStreamStep {
+        LiveStreamStep(committedDelta: text, pendingText: pending ?? "", language: language)
+    }
+
+    public static func parse(_ json: String) throws -> WhistleStreamOutput {
+        do {
+            return try JSONDecoder().decode(WhistleStreamOutput.self, from: Data(json.utf8))
+        } catch {
+            throw WhistleTranscriberError.invalidOutput(String(describing: error))
+        }
+    }
+
+    public static func decodeNativeStreamBuffer(
+        _ buffer: [CChar],
+        lastErrorMessage: String
+    ) throws -> WhistleStreamOutput {
+        try parse(WhistleNativeBufferDecoder.string(from: buffer, lastErrorMessage: lastErrorMessage))
+    }
+}
+
 /// Minimal runtime seam representing a loaded Whistle model.
 public protocol WhistleRuntime: Sendable {
     func transcribe(
@@ -182,6 +246,8 @@ public protocol WhistleRuntime: Sendable {
         language: String?,
         keywords: [String]
     ) async throws -> WhistleTranscriptionOutput
+
+    func makeStreamSession(language: String?, keywords: [String]) async throws -> any LiveStreamSession
 
     func unloadModels() async
 }
@@ -200,6 +266,9 @@ public actor WhistleTranscriptionActor {
 
     private var state: LoadingState = .uninitialized
     private let runtimeLoader: RuntimeLoader
+    private var activeStreamSession: (any LiveStreamSession)?
+    private var activeStreamID: UUID?
+    private var pendingStreamCreationID: UUID?
 
     public init(runtimeLoader: RuntimeLoader? = nil) {
         self.runtimeLoader = runtimeLoader ?? Self.defaultRuntimeLoader
@@ -245,12 +314,7 @@ public actor WhistleTranscriptionActor {
         }
     }
 
-    public func transcribe(
-        audioSamples: [Float],
-        language: String?,
-        keywords: [String]
-    ) async throws -> WhistleTranscriptionOutput {
-        let runtime: any WhistleRuntime
+    private func resolvedRuntime() async throws -> any WhistleRuntime {
         switch state {
         case .uninitialized:
             throw WhistleTranscriberError.notInitialized
@@ -259,10 +323,18 @@ public actor WhistleTranscriptionActor {
             guard case .ready(let loadedRuntime) = state else {
                 throw WhistleTranscriberError.notInitialized
             }
-            runtime = loadedRuntime
+            return loadedRuntime
         case .ready(let loadedRuntime):
-            runtime = loadedRuntime
+            return loadedRuntime
         }
+    }
+
+    public func transcribe(
+        audioSamples: [Float],
+        language: String?,
+        keywords: [String]
+    ) async throws -> WhistleTranscriptionOutput {
+        let runtime = try await resolvedRuntime()
 
         guard !audioSamples.isEmpty else {
             throw STTError.emptyAudioData
@@ -275,6 +347,56 @@ public actor WhistleTranscriptionActor {
         )
     }
 
+    /// Begins a streaming session. Any previous active session is stopped
+    /// first (superseded sessions can never corrupt the new one — their
+    /// handles fail the id check in `processStreamChunk`/`stopStreamSession`).
+    public func makeStreamSession(
+        language: String?,
+        keywords: [String]
+    ) async throws -> any LiveStreamSession {
+        let runtime = try await resolvedRuntime()
+        // Creation token: a concurrent make/unload supersedes this call at
+        // either await point, and the loser stops its session and throws
+        // instead of orphaning the winner's handle.
+        let creationID = UUID()
+        pendingStreamCreationID = creationID
+        if let existing = activeStreamSession {
+            activeStreamSession = nil
+            activeStreamID = nil
+            _ = try? await existing.stop()
+        }
+        guard pendingStreamCreationID == creationID else { throw CancellationError() }
+        let rawSession = try await runtime.makeStreamSession(language: language, keywords: keywords)
+        guard pendingStreamCreationID == creationID else {
+            _ = try? await rawSession.stop()
+            throw CancellationError()
+        }
+        pendingStreamCreationID = nil
+        let id = UUID()
+        activeStreamSession = rawSession
+        activeStreamID = id
+        return WhistleActorStreamSession(actor: self, id: id)
+    }
+
+    func processStreamChunk(id: UUID, chunk: [Float]) async throws -> LiveStreamStep {
+        guard let session = activeStreamSession, activeStreamID == id else {
+            throw WhistleTranscriberError.notInitialized
+        }
+        guard !chunk.isEmpty else {
+            throw STTError.emptyAudioData
+        }
+        return try await session.process(chunk: chunk)
+    }
+
+    func stopStreamSession(id: UUID) async throws -> LiveStreamStep {
+        guard let session = activeStreamSession, activeStreamID == id else {
+            return .empty
+        }
+        activeStreamSession = nil
+        activeStreamID = nil
+        return try await session.stop()
+    }
+
     public func unload() async {
         switch state {
         case .uninitialized:
@@ -284,8 +406,44 @@ public actor WhistleTranscriptionActor {
             task.cancel()
         case .ready(let runtime):
             state = .uninitialized
+            pendingStreamCreationID = nil
+            if let activeStreamSession {
+                self.activeStreamSession = nil
+                activeStreamID = nil
+                _ = try? await activeStreamSession.stop()
+            }
             await runtime.unloadModels()
         }
+    }
+}
+
+/// Session handle vended by `WhistleTranscriptionActor`; every native stream
+/// call funnels back through the actor so global engine state stays serialized.
+private struct WhistleActorStreamSession: LiveStreamSession, Sendable {
+    let actor: WhistleTranscriptionActor
+    let id: UUID
+
+    func process(chunk: [Float]) async throws -> LiveStreamStep {
+        try await actor.processStreamChunk(id: id, chunk: chunk)
+    }
+
+    func stop() async throws -> LiveStreamStep {
+        try await actor.stopStreamSession(id: id)
+    }
+}
+
+extension WhistleEngine: LiveStreamingEngine {
+    /// Begins a live streaming session; initializes the model first if needed
+    /// (including the one-time download) and routes every native stream call
+    /// through the shared actor via the returned handle.
+    public func makeLiveStreamSession(language: String?) async throws -> any LiveStreamSession {
+        if await !actor.isReady {
+            try await actor.initialize(config: config)
+        }
+        return try await actor.makeStreamSession(
+            language: language ?? config.language,
+            keywords: config.keywords
+        )
     }
 }
 
@@ -460,7 +618,7 @@ public enum WhistleModelDownloader {
 private final class CactusWhistleRuntime: WhistleRuntime, @unchecked Sendable {
     /// Output buffer must comfortably hold the JSON transcript; the engine
     /// caps transcripts at 320 tokens, and 256 KB matches upstream's default.
-    private static let outputCapacity = 262_144
+    static let outputCapacity = 262_144
 
     init(modelData: Data) throws {
         let rc = modelData.withUnsafeBytes { rawBuffer -> Int32 in
@@ -509,14 +667,76 @@ private final class CactusWhistleRuntime: WhistleRuntime, @unchecked Sendable {
         )
     }
 
+    func makeStreamSession(
+        language: String?,
+        keywords: [String]
+    ) async throws -> any LiveStreamSession {
+        CactusWhistleStreamSession(language: language, keywords: keywords)
+    }
+
     func unloadModels() async {
         // The C API exposes no model unload; reset engine session state.
         // The weights stay resident for the process lifetime (16.9 MB).
         cactus_reset()
     }
 
-    private static func lastErrorMessage() -> String {
+    static func lastErrorMessage() -> String {
         guard let ptr = cactus_last_error() else { return "unknown native error" }
         return String(cString: ptr)
+    }
+}
+
+/// Native streaming session bridging `cactus_stream_transcribe_*`.
+/// Only ever driven through `WhistleTranscriptionActor` handles.
+private final class CactusWhistleStreamSession: LiveStreamSession, @unchecked Sendable {
+    private let languagePtr: UnsafeMutablePointer<CChar>?
+    private let keywordsPtr: UnsafeMutablePointer<CChar>?
+
+    init(language: String?, keywords: [String]) {
+        languagePtr = language.map { strdup($0) }
+        keywordsPtr = keywords.isEmpty ? nil : strdup(keywords.joined(separator: "\n"))
+    }
+
+    deinit {
+        if let languagePtr { free(languagePtr) }
+        if let keywordsPtr { free(keywordsPtr) }
+    }
+
+    func process(chunk: [Float]) async throws -> LiveStreamStep {
+        // Return code is the committed-word count for this pass, not a
+        // success flag (verified against the native engine in #41 probes).
+        try runCall { out, capacity in
+            chunk.withUnsafeBufferPointer { samples in
+                _ = cactus_stream_transcribe_process(
+                    samples.baseAddress,
+                    Int32(samples.count),
+                    languagePtr.flatMap { UnsafePointer($0) },
+                    keywordsPtr.flatMap { UnsafePointer($0) },
+                    out,
+                    capacity
+                )
+            }
+        }
+    }
+
+    func stop() async throws -> LiveStreamStep {
+        try runCall { out, capacity in
+            _ = cactus_stream_transcribe_stop(out, capacity)
+        }
+    }
+
+    private func runCall(
+        _ call: (UnsafeMutablePointer<CChar>, Int32) -> Void
+    ) throws -> LiveStreamStep {
+        var buffer = [CChar](repeating: 0, count: CactusWhistleRuntime.outputCapacity)
+        let capacity = Int32(CactusWhistleRuntime.outputCapacity)
+        buffer.withUnsafeMutableBufferPointer { out in
+            guard let base = out.baseAddress else { return }
+            call(base, capacity)
+        }
+        return try WhistleStreamOutput.decodeNativeStreamBuffer(
+            buffer,
+            lastErrorMessage: CactusWhistleRuntime.lastErrorMessage()
+        ).step
     }
 }
