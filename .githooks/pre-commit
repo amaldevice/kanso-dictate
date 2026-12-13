@@ -1,0 +1,6 @@
+#!/bin/sh
+# Kanso Dictate Local Pre-Commit Verification Hook
+# Invokes scripts/ci/verify-local.sh as single source of truth for local guardrails.
+
+ROOT="$(git rev-parse --show-toplevel)"
+exec "$ROOT/scripts/ci/verify-local.sh"

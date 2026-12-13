@@ -1,0 +1,36 @@
+#!/bin/sh
+# Kanso Dictate Local Pre-Push Verification Hook
+# Catches compiler errors and test regressions before code is pushed.
+# Mirrors the CI gate (.github/workflows/ci.yml): build tests, then run suite.
+
+ROOT="$(git rev-parse --show-toplevel)"
+
+if [ -d /Applications/Xcode.app/Contents/Developer ]; then
+    export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+fi
+
+if ! command -v swift >/dev/null 2>&1; then
+    echo "==> [Pre-Push Hook] 'swift' not found in PATH. Skipping local SwiftPM verification."
+    exit 0
+fi
+
+cd "$ROOT" || exit 1
+
+echo "==> [Pre-Push Hook] Building package and tests..."
+if ! swift build --build-tests; then
+    echo ""
+    echo "❌ [Pre-Push Error] Build failed!"
+    echo "👉 Please fix compilation errors locally before pushing to remote."
+    exit 1
+fi
+
+echo "==> [Pre-Push Hook] Running KansoCore test suite..."
+if ! swift run KansoCoreTests; then
+    echo ""
+    echo "❌ [Pre-Push Error] Test suite failed!"
+    echo "👉 Please fix test failures locally before pushing to remote."
+    exit 1
+fi
+
+echo "✅ [Pre-Push Hook] Verification passed. Proceeding with push."
+exit 0
