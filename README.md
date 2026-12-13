@@ -212,12 +212,29 @@ swift run KansoDictate --test-inject "Hello from Kanso Dictate!"
 
 ---
 
+## Git Hooks (optional, recommended)
+
+The repo ships local guardrails in `.githooks/` (same pattern as Morrow). Enable them once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+- **pre-commit** → `scripts/ci/verify-local.sh`: fast (<5s) checks on staged files — unresolved conflict markers, oversized files (>5MB), and forbidden artifacts (Whistle `.cact` weights are downloaded at runtime, never committed; `.dmg`/`.app` are build outputs).
+- **pre-push** → mirrors CI: `swift build --build-tests`, then runs the full `KansoCoreTests` suite. Skips with a notice when `swift` is unavailable.
+
+---
+
 ## Project Structure
 
 ```text
 kanso-dictate/
 ├── Package.swift                               # Dual-target Swift 6 package definition
+├── .githooks/
+│   ├── pre-commit                              # Fast staged-file guard (delegates to scripts/ci)
+│   └── pre-push                                # CI-mirroring build + test gate
 ├── scripts/
+│   ├── ci/verify-local.sh                      # Pre-commit checks (single source of truth)
 │   ├── build-app.sh                            # Automated .app packager with codesign
 │   ├── build-dmg.sh                            # Drag-to-Applications DMG packager
 │   └── make-icon.swift                         # Art → masked .icns icon pipeline
