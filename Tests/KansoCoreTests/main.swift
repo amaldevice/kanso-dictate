@@ -605,11 +605,13 @@ func testDynamicEngineSwitching() async {
     let suiteName = "test.dictation.switching.\(UUID().uuidString)"
     let testDefaults = UserDefaults(suiteName: suiteName)!
     // Verify STTProviderMode enum
-    assert(STTProviderMode.allCases == [.remote, .local, .gemini, .deepgram, .cloudflare, .assemblyai, .speechmatics, .revai, .elevenlabs])
+    assert(STTProviderMode.allCases == [.remote, .local, .whistle, .gemini, .deepgram, .cloudflare, .assemblyai, .speechmatics, .revai, .elevenlabs])
     assert(STTProviderMode.remote.rawValue == "remote")
     assert(STTProviderMode.local.rawValue == "local")
+    assert(STTProviderMode.whistle.rawValue == "whistle")
     assert(STTProviderMode(rawValue: "remote") == .remote)
     assert(STTProviderMode(rawValue: "local") == .local)
+    assert(STTProviderMode(rawValue: "whistle") == .whistle)
 
     // Test local configuration from preferences
     testDefaults.set(STTProviderMode.local.rawValue, forKey: "stt_provider_mode")
@@ -626,6 +628,30 @@ func testDynamicEngineSwitching() async {
     assert(coordinator.activeEngine.identifier == "remote.whisper-large-v3-turbo", "Configured engine should be remote whisper")
     assert(coordinator.activeEngine.displayName == "Remote (whisper-large-v3-turbo)")
     assert(coordinator.activeEngine.isLocal == false)
+
+    // Test whistle configuration from preferences (supported language + keywords)
+    testDefaults.set(STTProviderMode.whistle.rawValue, forKey: "stt_provider_mode")
+    testDefaults.set("de", forKey: "whistle_language")
+    testDefaults.set("Kanso\nAcme Corp", forKey: "whistle_keywords")
+    coordinator.configureEngineFromPreferences(defaults: testDefaults)
+    assert(coordinator.activeEngine.identifier == "whistle.cactus", "Configured engine should be Whistle")
+    assert(coordinator.activeEngine.displayName == "Local Whistle (16.9 MB)")
+    assert(coordinator.activeEngine.isLocal == true)
+    if let whistleEngine = coordinator.activeEngine as? WhistleEngine {
+        assert(whistleEngine.config.language == "de", "Whistle language preference should be applied")
+        assert(whistleEngine.config.keywords == ["Kanso", "Acme Corp"], "Whistle keywords preference should be applied")
+    } else {
+        assertionFailure("Expected WhistleEngine from whistle preferences")
+    }
+
+    // Unsupported whistle language preference must fall back to auto-detect.
+    testDefaults.set("id", forKey: "whistle_language")
+    coordinator.configureEngineFromPreferences(defaults: testDefaults)
+    if let whistleEngine = coordinator.activeEngine as? WhistleEngine {
+        assert(whistleEngine.config.language == nil, "Unsupported language preference must be ignored")
+    } else {
+        assertionFailure("Expected WhistleEngine from whistle preferences")
+    }
 
     testDefaults.removePersistentDomain(forName: suiteName)
 }
@@ -2266,6 +2292,7 @@ await testTrimmedFactoryCredentials()
 print("✔ DictationCoordinator trimmed credentials verified")
 await runCoordinatorPipelineTests()
 try await runWhisperActorStateTests()
+try await runWhistleEngineTests()
 runHUDStateMachineTests()
 runAudioRecorderStateTests()
 await runPermissionPollingTests()

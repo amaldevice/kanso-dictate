@@ -25,6 +25,8 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var revaiModel: String
     @Published public var elevenlabsApiKey: String
     @Published public var elevenlabsModel: String
+    @Published public var whistleLanguage: String
+    @Published public var whistleKeywords: String
     @Published public var pttTrigger: PTTTriggerKey
     public let permissionCoordinator: PermissionPollingCoordinator
     public var onSettingsChanged: (@MainActor () -> Void)?
@@ -57,6 +59,40 @@ public final class SettingsViewModel: ObservableObject {
         self.revaiModel = UserDefaults.standard.string(forKey: "revai_model") ?? RevAISTTConfig.defaultModel
         self.elevenlabsApiKey = UserDefaults.standard.string(forKey: "elevenlabs_api_key") ?? ""
         self.elevenlabsModel = UserDefaults.standard.string(forKey: "elevenlabs_model") ?? ElevenLabsSTTConfig.defaultModel
+        self.whistleLanguage = UserDefaults.standard.string(forKey: "whistle_language") ?? ""
+        self.whistleKeywords = UserDefaults.standard.string(forKey: "whistle_keywords") ?? ""
+    }
+
+    @Published public var whistleModelStatusText: String = "Checking model…"
+    @Published public var whistleIsDownloading: Bool = false
+
+    /// Refreshes Whistle model status by verifying the on-disk file's hash —
+    /// a merely present-but-corrupt file reports as invalid, not ready.
+    public func refreshWhistleModelStatus() async {
+        let status = await Task.detached {
+            WhistleModelDownloader.modelStatus(config: WhistleConfig())
+        }.value
+        switch status {
+        case .ready:
+            whistleModelStatusText = "Model downloaded and verified (16.9 MB, on this Mac)."
+        case .missing:
+            whistleModelStatusText = "Model not downloaded yet — it downloads once (16.9 MB) on your first Whistle dictation, or use the button below."
+        case .invalid:
+            whistleModelStatusText = "Model file is corrupt — download again to repair it."
+        }
+    }
+
+    public func downloadWhistleModel() async {
+        guard !whistleIsDownloading else { return }
+        whistleIsDownloading = true
+        whistleModelStatusText = "Downloading model (16.9 MB)…"
+        defer { whistleIsDownloading = false }
+        do {
+            _ = try await WhistleModelDownloader.ensureModelDownloaded(config: WhistleConfig())
+            await refreshWhistleModelStatus()
+        } catch {
+            whistleModelStatusText = "Download failed: \(error.localizedDescription) Tap Download to retry."
+        }
     }
 
     public func save() {
@@ -80,6 +116,8 @@ public final class SettingsViewModel: ObservableObject {
         UserDefaults.standard.set(revaiModel, forKey: "revai_model")
         UserDefaults.standard.set(elevenlabsApiKey, forKey: "elevenlabs_api_key")
         UserDefaults.standard.set(elevenlabsModel, forKey: "elevenlabs_model")
+        UserDefaults.standard.set(whistleLanguage, forKey: "whistle_language")
+        UserDefaults.standard.set(whistleKeywords, forKey: "whistle_keywords")
         pttTrigger.save()
         onSettingsChanged?()
     }
@@ -137,6 +175,7 @@ public struct SettingsView: View {
                     Picker("Provider:", selection: $viewModel.providerMode) {
                         Text("Remote (OpenAI-Compatible)").tag(STTProviderMode.remote)
                         Text("Local (WhisperKit CoreML)").tag(STTProviderMode.local)
+                        Text("Whistle (Local, 16.9 MB)").tag(STTProviderMode.whistle)
                         Divider()
                         Text("Gemini (Free Tier)").tag(STTProviderMode.gemini)
                         Text("Deepgram (Free Tier)").tag(STTProviderMode.deepgram)
@@ -260,6 +299,33 @@ public struct SettingsView: View {
                         .onChange(of: viewModel.elevenlabsModel) { viewModel.save() }
 
                     Text("Cloud transcription via ElevenLabs Scribe (~12 min/mo free). Audio leaves the device, unlike Local mode.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else if viewModel.providerMode == .whistle {
+                    Text(viewModel.whistleModelStatusText)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .task { await viewModel.refreshWhistleModelStatus() }
+
+                    Button(viewModel.whistleIsDownloading ? "Downloading…" : "Download Model Now") {
+                        Task { await viewModel.downloadWhistleModel() }
+                    }
+                    .disabled(viewModel.whistleIsDownloading)
+
+                    TextField("Language Override (blank = auto-detect):", text: $viewModel.whistleLanguage)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: viewModel.whistleLanguage) { viewModel.save() }
+
+                    Text("Keywords to favour, one per line (names, places, jargon):")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    TextEditor(text: $viewModel.whistleKeywords)
+                        .font(.body)
+                        .frame(height: 64)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
+                        .onChange(of: viewModel.whistleKeywords) { viewModel.save() }
+
+                    Text("Runs 100% locally on-device using the Whistle speech model (16.9 MB, CPU). Supports English, German, French, Spanish, Italian, Dutch and Polish only — other languages need WhisperKit or a remote provider.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else {

@@ -77,6 +77,11 @@ public final class DictationCoordinator: ObservableObject {
                 downloadBase: downloadBase
             )
             return WhisperKitEngine(config: config)
+        case .whistle:
+            // WhistleConfig drops unsupported language codes to auto-detect.
+            let language = defaults.string(forKey: "whistle_language")
+            let keywords = WhistleConfig.parseKeywords(defaults.string(forKey: "whistle_keywords") ?? "")
+            return WhistleEngine(config: WhistleConfig(language: language, keywords: keywords))
         case .remote:
             let baseURLStr = defaults.string(forKey: "stt_base_url") ?? "https://api.groq.com/openai/v1"
             let rawKey = defaults.string(forKey: "stt_api_key")?.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -20,7 +20,7 @@ The system subsystem responsible for pasting transcription results into the fron
 The polymorphic transcription abstraction interface that consumes 16kHz mono audio and returns raw text.
 
 ### Local STT Engine
-A speech-to-text implementation running entirely on-device using CoreML and the Apple Silicon Neural Engine (ANE), specifically via `WhisperKit`.
+A speech-to-text implementation running entirely on-device, either via `WhisperKit` (CoreML / Apple Silicon Neural Engine) or via `Whistle` (Cactus Compute's 16.9 MB CPU model; seven languages: en, de, fr, es, it, nl, pl).
 
 ### Remote STT Engine
 A speech-to-text implementation sending audio over HTTP to a cloud endpoint: either an OpenAI-compatible `/v1/audio/transcriptions` endpoint (e.g. Groq, OpenAI, Mistral Voxtral, Fireworks AI, Together AI, Ollama, self-hosted vLLM) or a first-class proprietary engine (Gemini Developer API, Deepgram, Cloudflare Workers AI, AssemblyAI, Speechmatics, Rev.ai, ElevenLabs Scribe).
