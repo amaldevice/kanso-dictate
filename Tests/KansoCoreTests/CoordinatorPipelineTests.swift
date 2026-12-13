@@ -290,4 +290,293 @@ func runCoordinatorPipelineTests() async {
     print("✔ DictationCoordinator superseded error and micro-tap stale-task ignoring verified")
     await testOutOfOrderCompletionAcrossRapidCycles()
     print("✔ DictationCoordinator out-of-order stale completion across rapid cycles verified")
+    await testLivePreviewStreamsAndFinalizesOnRelease()
+    print("✔ DictationCoordinator live preview streaming and final flush verified")
+    await testLiveMicroTapDiscardsPreview()
+    print("✔ DictationCoordinator live micro-tap discards preview verified")
+    await testLiveErrorFallsBackToBatch()
+    print("✔ DictationCoordinator live error falls back to batch verified")
+    await testLiveEngineSwitchMidRecordingCancelsPreview()
+    print("✔ DictationCoordinator engine switch mid-live-recording cancels preview verified")
+}
+
+private final class PipelineMockChunkRecorder: ChunkedAudioRecordingService, @unchecked Sendable {
+    var stubbedDuration: Double
+    var isRecording: Bool = false
+
+    private let lock = NSLock()
+    private var continuation: AsyncStream<[Float]>.Continuation?
+    private var _emittedChunkCount = 0
+
+    init(stubbedDuration: Double = 2.0) {
+        self.stubbedDuration = stubbedDuration
+    }
+
+    var emittedChunkCount: Int { lock.withLock { _emittedChunkCount } }
+
+    func makeChunkStream(chunkSize: Int) -> AsyncStream<[Float]> {
+        AsyncStream { continuation in
+            self.lock.withLock { self.continuation = continuation }
+        }
+    }
+
+    func pushChunk(_ samples: [Float]) {
+        let cont = lock.withLock { () -> AsyncStream<[Float]>.Continuation? in
+            _emittedChunkCount += 1
+            return continuation
+        }
+        cont?.yield(samples)
+    }
+
+    func startRecording() throws {
+        isRecording = true
+    }
+
+    func stopRecording() throws -> AudioRecording {
+        isRecording = false
+        let cont = lock.withLock { () -> AsyncStream<[Float]>.Continuation? in
+            defer { continuation = nil }
+            return continuation
+        }
+        cont?.finish()
+        return AudioRecording(
+            wavData: Data([0x52, 0x49, 0x46, 0x46]),
+            samples: [0.0],
+            durationSeconds: stubbedDuration
+        )
+    }
+}
+
+private final class MockLiveSession: LiveStreamSession, @unchecked Sendable {
+    private let lock = NSLock()
+    private var steps: [LiveStreamStep]
+    private let finalStep: LiveStreamStep
+    private let errorOnProcessIndex: Int?
+    private var _processCount = 0
+    private var _stopCount = 0
+
+    init(steps: [LiveStreamStep], finalStep: LiveStreamStep, errorOnProcessIndex: Int? = nil) {
+        self.steps = steps
+        self.finalStep = finalStep
+        self.errorOnProcessIndex = errorOnProcessIndex
+    }
+
+    var stopCount: Int { lock.withLock { _stopCount } }
+
+    func process(chunk: [Float]) async throws -> LiveStreamStep {
+        let index = lock.withLock { () -> Int in
+            defer { _processCount += 1 }
+            return _processCount
+        }
+        if let errorOnProcessIndex, index == errorOnProcessIndex {
+            throw STTError.networkError("simulated stream failure")
+        }
+        return lock.withLock {
+            if steps.isEmpty { return LiveStreamStep(committedDelta: "", pendingText: "", language: "en") }
+            return steps.removeFirst()
+        }
+    }
+
+    func stop() async throws -> LiveStreamStep {
+        lock.withLock { _stopCount += 1 }
+        return finalStep
+    }
+}
+
+private final class ControllableLiveEngine: LiveStreamingEngine, @unchecked Sendable {
+    let identifier = "mock.live.whistle"
+    let displayName = "Mock Live Whistle"
+    let isLocal = true
+
+    private let lock = NSLock()
+    private var _batchCallCount = 0
+    private var _sessions: [MockLiveSession] = []
+    var batchResultText = "batch fallback final"
+    var scriptedSteps: [LiveStreamStep] = []
+    var finalStep = LiveStreamStep(committedDelta: "", pendingText: "", language: "en")
+    var errorOnProcessIndex: Int?
+
+    var batchCallCount: Int { lock.withLock { _batchCallCount } }
+    var sessions: [MockLiveSession] { lock.withLock { _sessions } }
+
+    func transcribe(
+        audioData: Data,
+        language: String?,
+        prompt: String?
+    ) async throws -> TranscriptionResult {
+        lock.withLock { _batchCallCount += 1 }
+        return TranscriptionResult(
+            text: batchResultText,
+            durationSeconds: 1.0,
+            engineIdentifier: identifier,
+            timestamp: Date()
+        )
+    }
+
+    func makeLiveStreamSession(language: String?) async throws -> any LiveStreamSession {
+        let session = MockLiveSession(
+            steps: scriptedSteps,
+            finalStep: finalStep,
+            errorOnProcessIndex: errorOnProcessIndex
+        )
+        lock.withLock { _sessions.append(session) }
+        return session
+    }
+}
+
+private func scriptedLiveEngine() -> ControllableLiveEngine {
+    let engine = ControllableLiveEngine()
+    engine.scriptedSteps = [
+        LiveStreamStep(committedDelta: "", pendingText: "Turn off the kitchen.", language: "en"),
+        LiveStreamStep(committedDelta: "Turn off the", pendingText: "kitchen lights.", language: "en"),
+        LiveStreamStep(committedDelta: "kitchen lights.", pendingText: "", language: "en"),
+    ]
+    engine.finalStep = LiveStreamStep(committedDelta: " Please.", pendingText: "", language: "en")
+    return engine
+}
+
+@MainActor
+private func pollUntil(_ condition: () -> Bool) async {
+    var waits = 0
+    while waits < 100 && !condition() {
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        waits += 1
+    }
+}
+
+@MainActor
+private func makeLiveTestCoordinator(
+    recorder: PipelineMockChunkRecorder,
+    engine: ControllableLiveEngine
+) -> (coordinator: DictationCoordinator, historyStore: HistoryStore, cleanup: () -> Void) {
+    let (coordinator, historyStore, cleanup) = makeTestCoordinator(recorder: recorder, engine: engine)
+    return (coordinator, historyStore, cleanup)
+}
+
+@MainActor
+private func testLivePreviewStreamsAndFinalizesOnRelease() async {
+    let recorder = PipelineMockChunkRecorder(stubbedDuration: 2.0)
+    let engine = scriptedLiveEngine()
+    // Batch result for the same audio; #42 pastes THIS, never the live text.
+    engine.batchResultText = "Turn off the kitchen lights. Please."
+    let (coordinator, historyStore, cleanup) = makeLiveTestCoordinator(recorder: recorder, engine: engine)
+    defer { cleanup() }
+
+    coordinator.startDictation()
+    assert(coordinator.state == .recording, "Live dictation should be recording")
+    assert(coordinator.liveCommittedText.isEmpty && coordinator.livePendingText.isEmpty)
+
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.livePendingText == "Turn off the kitchen." }
+    assert(coordinator.livePendingText == "Turn off the kitchen.", "Pending tail should preview, got '\(coordinator.livePendingText)'")
+    assert(coordinator.liveCommittedText.isEmpty, "Nothing committed after first pass, got '\(coordinator.liveCommittedText)'")
+
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.liveCommittedText == "Turn off the" }
+    assert(coordinator.liveCommittedText == "Turn off the", "Got '\(coordinator.liveCommittedText)'")
+    assert(coordinator.livePendingText == "kitchen lights.", "Got '\(coordinator.livePendingText)'")
+
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.liveCommittedText == "Turn off the kitchen lights." }
+    assert(coordinator.liveCommittedText == "Turn off the kitchen lights.", "Committed must be append-only monotonic, got '\(coordinator.liveCommittedText)'")
+
+    coordinator.stopDictation()
+    assert(coordinator.state == .transcribing, "Release should enter .transcribing while flushing, got \(coordinator.state)")
+    await pollUntil { coordinator.state == .idle }
+    assert(coordinator.state == .idle, "Live cycle should finish at .idle, got \(coordinator.state)")
+    assert(
+        coordinator.lastTranscribedText == "Turn off the kitchen lights. Please.",
+        "Final delta must join without double space, got '\(coordinator.lastTranscribedText)'"
+    )
+    assert(historyStore.records.count == 1, "Exactly one history record expected")
+    assert(historyStore.records.first?.text == "Turn off the kitchen lights. Please.")
+    assert(historyStore.records.first?.engineIdentifier == engine.identifier)
+    assert(engine.batchCallCount == 1, "Release must paste the batch transcript (per #42 scope), exactly once")
+    assert(engine.sessions.count == 1 && engine.sessions.first?.stopCount == 1, "Session must be stopped exactly once")
+    assert(coordinator.liveCommittedText.isEmpty && coordinator.livePendingText.isEmpty, "Preview must clear after completion")
+    assert(coordinator.liveChunkLag == 0, "No chunk lag expected after completion, got \(coordinator.liveChunkLag)")
+}
+
+@MainActor
+private func testLiveMicroTapDiscardsPreview() async {
+    let recorder = PipelineMockChunkRecorder(stubbedDuration: 0.1)
+    let engine = scriptedLiveEngine()
+    let (coordinator, historyStore, cleanup) = makeLiveTestCoordinator(recorder: recorder, engine: engine)
+    defer { cleanup() }
+
+    coordinator.startDictation()
+    recorder.pushChunk([0.1])
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.liveCommittedText == "Turn off the" }
+
+    coordinator.stopDictation()
+    assert(coordinator.state == .idle, "Micro-tap must return to .idle synchronously, got \(coordinator.state)")
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    assert(historyStore.records.isEmpty, "Micro-tap must not record history")
+    assert(coordinator.lastTranscribedText.isEmpty, "Micro-tap must not set transcript")
+    assert(coordinator.liveCommittedText.isEmpty, "Micro-tap must discard preview text")
+    assert(engine.batchCallCount == 0, "Micro-tap must not invoke batch transcription")
+}
+
+@MainActor
+private func testLiveErrorFallsBackToBatch() async {
+    let recorder = PipelineMockChunkRecorder(stubbedDuration: 2.0)
+    let engine = scriptedLiveEngine()
+    engine.errorOnProcessIndex = 1 // second chunk process throws
+    engine.batchResultText = "batch fallback final"
+    let (coordinator, historyStore, cleanup) = makeLiveTestCoordinator(recorder: recorder, engine: engine)
+    defer { cleanup() }
+
+    var notifiedErrors: [String] = []
+    coordinator.onErrorNotification = { message in notifiedErrors.append(message) }
+
+    coordinator.startDictation()
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.livePendingText == "Turn off the kitchen." }
+    recorder.pushChunk([0.1]) // throws in session
+
+    coordinator.stopDictation()
+    await pollUntil { coordinator.state == .idle }
+    assert(coordinator.state == .idle, "Fallback should complete at .idle, got \(coordinator.state)")
+    assert(coordinator.lastTranscribedText == "batch fallback final", "Got '\(coordinator.lastTranscribedText)'")
+    assert(historyStore.records.count == 1, "Fallback transcript must be recorded once")
+    assert(engine.batchCallCount == 1, "Batch fallback must run exactly once")
+    assert(coordinator.livePendingText.isEmpty, "Preview must clear after fallback")
+    assert(
+        notifiedErrors.contains { $0.contains("simulated stream failure") },
+        "Live failure must surface to the user, got \(notifiedErrors)"
+    )
+}
+
+@MainActor
+private func testLiveEngineSwitchMidRecordingCancelsPreview() async {
+    let recorder = PipelineMockChunkRecorder(stubbedDuration: 2.0)
+    let engine = scriptedLiveEngine()
+    let (coordinator, historyStore, cleanup) = makeLiveTestCoordinator(recorder: recorder, engine: engine)
+    defer { cleanup() }
+
+    coordinator.startDictation()
+    recorder.pushChunk([0.1])
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.liveCommittedText == "Turn off the" }
+    assert(coordinator.state == .recording)
+
+    // Switch to a batch-only engine mid-recording (Settings hot-swap).
+    let batchEngine = ControllableSTTEngine()
+    coordinator.setEngine(batchEngine)
+    assert(coordinator.state == .recording, "Recording continues after engine switch")
+    assert(coordinator.liveCommittedText.isEmpty, "Preview must be discarded on switch")
+    assert(coordinator.livePendingText.isEmpty, "Pending must be discarded on switch")
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    assert(engine.sessions.first?.stopCount == 1, "Cancelled live session must be stopped exactly once")
+
+    // Release now finishes through the new engine's batch path.
+    coordinator.stopDictation()
+    assert(coordinator.state == .transcribing)
+    await batchEngine.waitForCall(count: 1)
+    batchEngine.resumeCall(at: 0, with: "switched engine transcript")
+    await pollUntil { coordinator.state == .idle }
+    assert(coordinator.state == .idle, "Switched cycle should finish at .idle, got \(coordinator.state)")
+    assert(coordinator.lastTranscribedText == "switched engine transcript")
+    assert(historyStore.records.count == 1, "Only the switched delivery may be recorded")
 }

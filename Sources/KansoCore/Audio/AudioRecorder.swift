@@ -107,6 +107,65 @@ public final class AudioRecorder: @unchecked Sendable {
     private var accumulatedSamples: [Float] = []
     private var _state: AudioRecorderState = .idle
     private let targetSampleRate: Double = 16_000.0
+    private var chunkContinuation: AsyncStream<[Float]>.Continuation?
+    private var chunkBuffer: [Float] = []
+    private var chunkSize: Int = 16_000
+    private var _emittedChunkCount: Int = 0
+
+    /// Number of chunks emitted in the current/last recording session.
+    /// Compare against a consumer's processed count to measure live lag.
+    public var emittedChunkCount: Int {
+        lock.withLock { _emittedChunkCount }
+    }
+
+    /// Creates the per-session chunk stream consumed by live STT engines.
+    /// Call before `startRecording()`; the stream finishes on stop (after
+    /// flushing any partial chunk), so each dictation gets a fresh stream.
+    public func makeChunkStream(chunkSize: Int = 16_000) -> AsyncStream<[Float]> {
+        var previous: AsyncStream<[Float]>.Continuation?
+        lock.withLock {
+            previous = chunkContinuation
+            chunkContinuation = nil
+            self.chunkSize = max(1, chunkSize)
+            chunkBuffer.removeAll(keepingCapacity: true)
+        }
+        previous?.finish()
+        return AsyncStream { continuation in
+            continuation.onTermination = { [weak self] _ in
+                self?.handleChunkConsumerTermination()
+            }
+            self.lock.withLock { self.chunkContinuation = continuation }
+        }
+    }
+
+    /// Consumer went away mid-recording (loop error/cancel): detach so the
+    /// tap stops accumulating chunks nobody will read. Batch capture via
+    /// `accumulatedSamples` is unaffected.
+    private func handleChunkConsumerTermination() {
+        lock.withLock {
+            chunkContinuation = nil
+            chunkBuffer.removeAll(keepingCapacity: false)
+        }
+    }
+
+    /// Flushes any partial chunk, then finishes the chunk stream.
+    private func flushAndFinishChunkStream() {
+        var remainder: [Float]?
+        var continuation: AsyncStream<[Float]>.Continuation?
+        lock.withLock {
+            continuation = chunkContinuation
+            chunkContinuation = nil
+            if !chunkBuffer.isEmpty {
+                remainder = chunkBuffer
+                chunkBuffer.removeAll(keepingCapacity: false)
+                _emittedChunkCount += 1
+            }
+        }
+        if let remainder {
+            continuation?.yield(remainder)
+        }
+        continuation?.finish()
+    }
 
     public var state: AudioRecorderState {
         lock.withLock { _state }
@@ -137,12 +196,15 @@ public final class AudioRecorder: @unchecked Sendable {
         }
         _state = .starting
         accumulatedSamples.removeAll(keepingCapacity: true)
+        chunkBuffer.removeAll(keepingCapacity: true)
+        _emittedChunkCount = 0
         lock.unlock()
 
         var tapInstalled = false
         var didTransitionToRecording = false
         defer {
             if !didTransitionToRecording {
+                flushAndFinishChunkStream()
                 if tapInstalled {
                     engine.removeTap()
                 }
@@ -196,10 +258,26 @@ public final class AudioRecorder: @unchecked Sendable {
 
             if status != .error, let channelData = convertedBuffer.floatChannelData?[0] {
                 let frameCount = Int(convertedBuffer.frameLength)
-                let pointer = UnsafeBufferPointer(start: channelData, count: frameCount)
+                let newSamples = Array(UnsafeBufferPointer(start: channelData, count: frameCount))
+                var readyChunks: [[Float]] = []
+                var continuation: AsyncStream<[Float]>.Continuation?
                 self.lock.withLock {
                     guard self._state == .recording else { return }
-                    self.accumulatedSamples.append(contentsOf: pointer)
+                    self.accumulatedSamples.append(contentsOf: newSamples)
+                    if self.chunkContinuation != nil {
+                        self.chunkBuffer.append(contentsOf: newSamples)
+                        while self.chunkBuffer.count >= self.chunkSize {
+                            readyChunks.append(Array(self.chunkBuffer.prefix(self.chunkSize)))
+                            self.chunkBuffer.removeFirst(self.chunkSize)
+                            self._emittedChunkCount += 1
+                        }
+                    }
+                    continuation = self.chunkContinuation
+                }
+                // Yield outside the lock; the stream is unbounded-buffered so
+                // this never blocks the audio thread.
+                for chunk in readyChunks {
+                    continuation?.yield(chunk)
                 }
             }
         }
@@ -230,6 +308,7 @@ public final class AudioRecorder: @unchecked Sendable {
         lock.unlock()
 
         teardownCapture()
+        flushAndFinishChunkStream()
 
         let duration = Double(capturedSamples.count) / targetSampleRate
         let wavData = WAVWriter.createWAVData(from: capturedSamples, sampleRate: UInt32(targetSampleRate), channels: 1)
@@ -249,6 +328,7 @@ public final class AudioRecorder: @unchecked Sendable {
         }
         if shouldStop {
             teardownCapture()
+            flushAndFinishChunkStream()
         }
     }
 

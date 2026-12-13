@@ -8,3 +8,15 @@ public protocol AudioRecordingService: Sendable {
 }
 
 extension AudioRecorder: AudioRecordingService {}
+
+/// Optional recording capability used by live-streaming STT engines:
+/// emits fixed-size mono sample chunks (default 1 s at 16 kHz) as they are
+/// captured, so transcription can run concurrently with recording.
+/// The stream is unbounded-buffered — the audio thread never blocks and
+/// chunks are never dropped; `emittedChunkCount` makes lag measurable.
+public protocol ChunkedAudioRecordingService: AudioRecordingService {
+    func makeChunkStream(chunkSize: Int) -> AsyncStream<[Float]>
+    var emittedChunkCount: Int { get }
+}
+
+extension AudioRecorder: ChunkedAudioRecordingService {}
