@@ -156,7 +156,25 @@ kanso-dictate/
 
 ## Development Workflow
 
-- Branch naming follows the existing convention (`feat/<topic>`, `docs/<topic>`, `fix/<topic>`); land work via pull request (merge commits, as in recent history).
-- Before pushing, run the test suite (`swift run KansoCoreTests`) — or enable the git hooks above and let `pre-push` enforce the CI gate locally.
-- Domain vocabulary lives in `GLOSSARY.md`; architecture decisions in `docs/adr/`. Keep new terms there in sync with the code.
-- Issue tracker and triage labels are documented in `docs/agents/issue-tracker.md` and `docs/agents/triage-labels.md`.
+- **Branches:** `feat/<topic>`, `fix/<topic>`, `docs/<topic>`, or `chore/<topic>`. Note that `.github/workflows/ci.yml` runs on pushes to `main` and `feat/**`, and on all PRs targeting `main`.
+- **Landing PRs:** Open a PR using [the PR template](.github/PULL_REQUEST_TEMPLATE.md) (issue templates live under `.github/ISSUE_TEMPLATE/`) and merge via **merge commit** (`gh pr merge <n> --merge --delete-branch`), matching recent history.
+- **Verification:** Before pushing, run `swift run KansoCoreTests` — or enable the git hooks above so `pre-push` enforces the CI gate locally. For Settings UI changes, attach `--screenshot-settings` evidence.
+- **Domain & agent docs:** Domain vocabulary lives in `GLOSSARY.md` and architecture decisions in `docs/adr/`. Issue tracker, triage labels, and dev/ops/release checklists live under `docs/agents/`.
+
+### Commit Naming Convention
+
+Use Conventional Commits: `<type>(<scope>): <imperative summary>` (`<scope>` is optional when a change spans multiple areas).
+
+| Type | When to use | Example |
+| :--- | :--- | :--- |
+| `feat` | New user-facing feature or workflow | `feat(whistle): stream live preview to HUD` |
+| `fix` | Bug fix (logic, GUI, packaging, CI) | `fix(gui): stop Settings window content clipping` |
+| `docs` | Documentation only (`README`, `CONTRIBUTING`, `docs/`) | `docs: document Whistle as EN-only default` |
+| `refactor` | Code restructuring without behavior change | `refactor(stt): extract shared batch job poller` |
+| `test` | Adding or stabilizing tests | `test(coordinator): verify duration cap warning` |
+| `chore` | Release bumps, maintenance, dependencies | `chore(release): bump to v0.3.2` |
+
+Common scopes: `gui`, `whistle`, `stt`, `hotkey`, `injector`, `history`, `coordinator`, `build`, `ops`, `release`, `tests`.
+
+- Keep the summary lowercase, imperative, and concise (~50–72 chars), with no trailing period.
+- Put root cause, behavior tradeoffs, or breaking notes in the commit body when non-obvious.
