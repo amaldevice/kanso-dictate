@@ -13,3 +13,7 @@ Five canonical roles (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-fo
 ### Domain docs
 
 Single-context (`GLOSSARY.md` + `docs/adr/` at root). See `docs/agents/domain.md`.
+
+### Dev, ops & release
+
+Branch, CI, signing, and tag-triggered DMG release flow. Read `docs/agents/dev-ops-release.md` before opening a PR, editing workflows/build scripts, or cutting a release.

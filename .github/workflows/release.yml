@@ -1,0 +1,66 @@
+name: Release DMG
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  release-dmg:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Swift environment
+        run: swift --version
+
+      - name: Verify tag matches Info.plist version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Sources/KansoDictate/Resources/Info.plist)"
+          echo "Tag version: ${TAG_VERSION}, Info.plist version: ${PLIST_VERSION}"
+          if [[ "${TAG_VERSION}" != "${PLIST_VERSION}" ]]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match CFBundleShortVersionString (${PLIST_VERSION})."
+            exit 1
+          fi
+
+      - name: Cache SwiftPM build artifacts
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: ${{ runner.os }}-spm-release-${{ hashFiles('Package.swift', 'Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-release-
+
+      - name: Execute test suite
+        run: swift run KansoCoreTests
+
+      - name: Build and package release DMG
+        env:
+          KANSO_CODESIGN_IDENTITY: ${{ secrets.KANSO_CODESIGN_IDENTITY }}
+        run: |
+          ./scripts/build-dmg.sh release
+          DMG_PATH=".build/bin/Kanso-Dictate-v${GITHUB_REF_NAME#v}-macos-arm64.dmg"
+          SHA256="$(shasum -a 256 "${DMG_PATH}" | awk '{print $1}')"
+          echo "DMG_PATH=${DMG_PATH}" >> "$GITHUB_ENV"
+          echo "DMG_SHA256=${SHA256}" >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KANSO_CODESIGN_IDENTITY: ${{ secrets.KANSO_CODESIGN_IDENTITY }}
+        run: |
+          SIGNING_NOTE="Ad-hoc signed (no stable Developer ID identity configured in CI secrets); macOS TCC grants reset on upgrade."
+          if [[ -n "${KANSO_CODESIGN_IDENTITY:-}" ]]; then
+            SIGNING_NOTE="Signed with configured release identity."
+          fi
+          gh release create "${GITHUB_REF_NAME}" "${DMG_PATH}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --notes "DMG SHA-256: \`${DMG_SHA256}\`
+
+          ${SIGNING_NOTE}"
