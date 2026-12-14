@@ -49,10 +49,9 @@ public final class WindowManager: ObservableObject {
             backing: .buffered,
             defer: false
         )
-        // Min size must stay >= the Settings view's fixed form width plus
-        // padding, or the window can shrink below what the form needs
-        // and clip it at both edges.
-        window.minSize = NSSize(width: 620, height: 480)
+        // Min size matches SettingsView's minimum frame so the window
+        // cannot shrink below what the grouped form needs.
+        window.minSize = NSSize(width: 520, height: 480)
         window.title = "Kanso Dictate - Settings"
         window.contentView = NSHostingView(rootView: SettingsView(coordinator: activeCoordinator, onHotkeyChanged: { [weak self] trigger in
             self?.hotkeyService?.setTrigger(trigger)

@@ -182,11 +182,7 @@ public struct SettingsView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            // Cap the form width: inside a ScrollView the form otherwise
-            // takes its ideal content width (long captions, multi-button
-            // permission rows) and overflows/clips at both window edges.
-            Form {
+        Form {
                 Section("Speech-to-Text Provider") {
                     Picker("Provider:", selection: $viewModel.providerMode) {
                         Text("Remote (OpenAI-Compatible)").tag(STTProviderMode.remote)
@@ -318,15 +314,18 @@ public struct SettingsView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .whistle {
-                    Text(viewModel.whistleModelStatusText)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .task { await viewModel.refreshWhistleModelStatus() }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(viewModel.whistleModelStatusText)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .task { await viewModel.refreshWhistleModelStatus() }
 
-                    Button(viewModel.whistleIsDownloading ? "Downloading…" : "Download Model Now") {
-                        Task { await viewModel.downloadWhistleModel() }
+                        Button(viewModel.whistleIsDownloading ? "Downloading…" : "Download Model Now") {
+                            Task { await viewModel.downloadWhistleModel() }
+                        }
+                        .disabled(viewModel.whistleIsDownloading)
                     }
-                    .disabled(viewModel.whistleIsDownloading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     Toggle("Insert text live into the target app", isOn: $viewModel.whistleLiveInsertion)
                         .onChange(of: viewModel.whistleLiveInsertion) { viewModel.save() }
@@ -339,14 +338,17 @@ public struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: viewModel.whistleLanguage) { viewModel.save() }
 
-                    Text("Keywords to favour, one per line (names, places, jargon):")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    TextEditor(text: $viewModel.whistleKeywords)
-                        .font(.body)
-                        .frame(height: 64)
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
-                        .onChange(of: viewModel.whistleKeywords) { viewModel.save() }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Keywords to favour, one per line (names, places, jargon):")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        TextEditor(text: $viewModel.whistleKeywords)
+                            .font(.body)
+                            .frame(height: 64)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
+                            .onChange(of: viewModel.whistleKeywords) { viewModel.save() }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     Text("Runs 100% locally on-device using the Whistle speech model (16.9 MB, CPU). Supports English, German, French, Spanish, Italian, Dutch and Polish only — other languages need WhisperKit or a remote provider.")
                         .font(.caption)
@@ -514,10 +516,8 @@ public struct SettingsView: View {
                 }
             }
         }
-        .padding()
-        .frame(width: 560)
-        }
-        .frame(minWidth: 600, minHeight: 480)
+        .formStyle(.grouped)
+        .frame(minWidth: 520, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
         .onAppear {
             permissionCoordinator.handleViewAppear()
         }
