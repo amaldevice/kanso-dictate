@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Releases & Install Instructions
+    url: https://github.com/amaldevice/kanso-dictate/releases
+    about: Check the latest DMG release and release notes before reporting fixed issues.

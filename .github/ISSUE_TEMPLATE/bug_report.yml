@@ -1,0 +1,60 @@
+name: Bug Report
+description: Report a bug in Kanso Dictate (UI, audio, transcription, hotkey, or text injection)
+title: "fix(<area>): <short summary>"
+labels:
+  - needs-triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Fill in the details below so we can reproduce and fix it quickly.
+  - type: input
+    id: version
+    attributes:
+      label: App Version & Install Method
+      description: Version shown in the app / DMG filename and how you installed it.
+      placeholder: "e.g. v0.3.2 DMG (or built from main @ commit abc1234)"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS Version & Chip
+      placeholder: "e.g. macOS 15.3, Apple M2"
+    validations:
+      required: true
+  - type: dropdown
+    id: provider
+    attributes:
+      label: Speech-to-Text Provider
+      options:
+        - Whistle (Local, 16.9 MB)
+        - Local (WhisperKit CoreML)
+        - Remote (OpenAI-Compatible)
+        - Gemini / Deepgram / Cloudflare / AssemblyAI / Speechmatics / Rev.ai / ElevenLabs
+        - Not applicable (hotkey / UI / packaging)
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal steps to trigger the issue.
+      placeholder: |
+        1. Open Settings...
+        2. Select provider ...
+        3. Press Right Option ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs Actual Behavior
+      placeholder: "Expected: ...\nActual: ..."
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Screenshots / Logs (Optional)
+      description: Attach screenshots (or `--screenshot-settings` output) and any console logs. Redact API keys/tokens first.
