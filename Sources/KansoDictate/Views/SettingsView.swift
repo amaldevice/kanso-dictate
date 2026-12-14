@@ -71,7 +71,13 @@ public final class SettingsViewModel: ObservableObject {
     }
 
     @Published public var whistleModelStatusText: String = "Checking model…"
+    @Published public var whistleModelStatus: WhistleModelDownloader.ModelStatus?
     @Published public var whistleIsDownloading: Bool = false
+
+    public var whistleDownloadButtonTitle: String {
+        if whistleIsDownloading { return "Downloading…" }
+        return whistleModelStatus == .ready ? "Model Downloaded" : "Download Model Now"
+    }
 
     /// Refreshes Whistle model status by verifying the on-disk file's hash —
     /// a merely present-but-corrupt file reports as invalid, not ready.
@@ -79,6 +85,7 @@ public final class SettingsViewModel: ObservableObject {
         let status = await Task.detached {
             WhistleModelDownloader.modelStatus(config: WhistleConfig())
         }.value
+        whistleModelStatus = status
         switch status {
         case .ready:
             whistleModelStatusText = "Model downloaded and verified (16.9 MB, on this Mac)."
@@ -320,10 +327,10 @@ public struct SettingsView: View {
                             .foregroundColor(.secondary)
                             .task { await viewModel.refreshWhistleModelStatus() }
 
-                        Button(viewModel.whistleIsDownloading ? "Downloading…" : "Download Model Now") {
+                        Button(viewModel.whistleDownloadButtonTitle) {
                             Task { await viewModel.downloadWhistleModel() }
                         }
-                        .disabled(viewModel.whistleIsDownloading)
+                        .disabled(viewModel.whistleIsDownloading || viewModel.whistleModelStatus == .ready)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
