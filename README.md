@@ -26,9 +26,9 @@ Commercial tools like Wispr Flow and Superwhisper wrap 120MB+ Electron container
   - 100% private and offline: audio bytes never touch the network.
   - Isolated inside a dedicated background `actor WhisperTranscriptionActor` off the main thread to prevent UI hitches during model loading and tensor evaluation.
   - Automatic model caching in `~/Library/Application Support/KansoDictate/models` (defaults to `openai_whisper-base` for sub-100ms chunk processing).
-- **Local Whistle Engine (16.9 MB)**:
+- **Local Whistle Engine (16.9 MB) — Recommended Default (EN Only)**:
   - Ultra-light on-device speech model by Cactus Compute — a 16.9 MB download (first use), CPU-only, Apache-2.0 — a fraction of WhisperKit's size with near-instant results on release.
-  - Seven languages: English, German, French, Spanish, Italian, Dutch, and Polish (a model limitation; other languages stay on WhisperKit or a remote provider).
+  - **Recommended default model for English (`EN` only)**: Indonesian (`ID`) is **not supported yet** (a model limitation; for Indonesian/`ID` or other languages, use WhisperKit or a remote provider).
   - **Live preview**: while holding the trigger, committed words and the still-unconfirmed tail stream into the floating HUD.
   - **Live insertion (opt-in, off by default)**: committed words paste into the frontmost app as you speak, Wispr Flow-style; your clipboard is restored when you release. Each chunk is its own undo unit, and switching apps mid-dictation pauses insertion (the full text is saved to history instead).
   - Vocabulary biasing via a keywords list in Settings (names, places, jargon the model should favour).
@@ -106,7 +106,8 @@ Commercial tools like Wispr Flow and Superwhisper wrap 120MB+ Electron container
 1. Download the latest release (`Kanso-Dictate-vX.Y.Z-macos-arm64.dmg`) from [Releases](https://github.com/amaldevice/kanso-dictate/releases).
 2. Open the DMG and drag **Kanso Dictate** into the **Applications** folder.
 3. Open **Kanso Dictate** via Spotlight (`Cmd + Space`).
-4. Open **Settings...** from the menu bar. Enable **Accessibility** for app control/text insertion and **Input Monitoring** for the global Option hotkey under System Settings → Privacy & Security; refresh status in Settings.
+4. Open **Settings...** from the menu bar. Select **Whistle (Local, 16.9 MB)** as the recommended default Speech-to-Text provider for English (`EN` only — Indonesian/`ID` is not supported yet; use **WhisperKit** or a remote provider for `ID`).
+5. Enable **Accessibility** for app control/text insertion and **Input Monitoring** for the global Option hotkey under System Settings → Privacy & Security; refresh status in Settings.
 
 ### Option 2: Build from Source (1-Line Local Install)
 
