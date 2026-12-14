@@ -183,6 +183,9 @@ public struct SettingsView: View {
 
     public var body: some View {
         ScrollView {
+            // Cap the form width: inside a ScrollView the form otherwise
+            // takes its ideal content width (long captions, multi-button
+            // permission rows) and overflows/clips at both window edges.
             Form {
                 Section("Speech-to-Text Provider") {
                     Picker("Provider:", selection: $viewModel.providerMode) {
@@ -416,77 +419,80 @@ public struct SettingsView: View {
 
             Section("Permissions") {
                 let permissions = permissionCoordinator.status
-                HStack {
+                VStack(alignment: .leading, spacing: 6) {
                     Label(
                         "Accessibility — \(permissions.isAccessibilityGranted ? "Granted" : "Not Granted")",
                         systemImage: permissions.isAccessibilityGranted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
                     )
                     .foregroundColor(permissions.isAccessibilityGranted ? .green : .orange)
 
-                    Spacer()
-
-                    Button("Refresh Status") {
-                        permissionCoordinator.refreshPermissions()
-                    }
-                    if !permissions.isAccessibilityGranted {
-                        Button("Grant Access") {
-                            _ = EventTapManager.isAccessibilityTrusted(prompt: true)
+                    HStack(spacing: 8) {
+                        Button("Refresh Status") {
                             permissionCoordinator.refreshPermissions()
                         }
-                    }
-                    Button("Open System Settings") {
-                        viewModel.openSystemSettings()
+                        if !permissions.isAccessibilityGranted {
+                            Button("Grant Access") {
+                                _ = EventTapManager.isAccessibilityTrusted(prompt: true)
+                                permissionCoordinator.refreshPermissions()
+                            }
+                        }
+                        Button("Open System Settings") {
+                            viewModel.openSystemSettings()
+                        }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text("Required for controlling apps and synthetic paste. Global hotkey also requires Input Monitoring.")
                     .font(.caption)
                     .foregroundColor(.secondary)
 
-                HStack {
+                VStack(alignment: .leading, spacing: 6) {
                     Label(
                         "Input Monitoring — \(permissions.isInputMonitoringGranted ? "Granted" : "Not Granted")",
                         systemImage: permissions.isInputMonitoringGranted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
                     )
                     .foregroundColor(permissions.isInputMonitoringGranted ? .green : .orange)
 
-                    Spacer()
-
-                    Button("Refresh Status") {
-                        permissionCoordinator.refreshPermissions()
-                    }
-                    if !permissions.isInputMonitoringGranted {
-                        Button("Request Access") {
-                            _ = EventTapManager.requestInputMonitoring()
+                    HStack(spacing: 8) {
+                        Button("Refresh Status") {
                             permissionCoordinator.refreshPermissions()
                         }
-                    }
-                    Button("Open System Settings") {
-                        viewModel.openInputMonitoringSettings()
+                        if !permissions.isInputMonitoringGranted {
+                            Button("Request Access") {
+                                _ = EventTapManager.requestInputMonitoring()
+                                permissionCoordinator.refreshPermissions()
+                            }
+                        }
+                        Button("Open System Settings") {
+                            viewModel.openInputMonitoringSettings()
+                        }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text(permissions.isInputMonitoringGranted ? "Granted — global Option key monitoring is authorized." : "Required to detect Option globally. Enable Kanso Dictate under System Settings → Privacy & Security → Input Monitoring.")
                     .font(.caption)
                     .foregroundColor(.secondary)
 
-                HStack {
+                VStack(alignment: .leading, spacing: 6) {
                     Label(
                         "Microphone — \(permissions.isMicrophoneGranted ? "Granted" : "Not Granted")",
                         systemImage: permissions.isMicrophoneGranted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
                     )
                     .foregroundColor(permissions.isMicrophoneGranted ? .green : .orange)
 
-                    Spacer()
-
                     if !permissions.isMicrophoneGranted {
-                        Button("Grant Access") {
-                            AVCaptureDevice.requestAccess(for: .audio) { _ in
-                                Task { @MainActor in permissionCoordinator.refreshPermissions() }
+                        HStack(spacing: 8) {
+                            Button("Grant Access") {
+                                AVCaptureDevice.requestAccess(for: .audio) { _ in
+                                    Task { @MainActor in permissionCoordinator.refreshPermissions() }
+                                }
                             }
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text(permissions.isMicrophoneGranted ? "Granted — audio capture ready." : "Required for audio capture. macOS prompts once; if denied, enable in System Settings → Privacy → Microphone.")
                     .font(.caption)
@@ -509,8 +515,9 @@ public struct SettingsView: View {
             }
         }
         .padding()
+        .frame(width: 560)
         }
-        .frame(minWidth: 480, minHeight: 460)
+        .frame(minWidth: 600, minHeight: 480)
         .onAppear {
             permissionCoordinator.handleViewAppear()
         }

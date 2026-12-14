@@ -74,6 +74,9 @@ swift run KansoDictate --test-engine gemini <YOUR_GEMINI_API_KEY>
 
 # 4. Test synthetic text injection and clipboard restoration into active window
 swift run KansoDictate --test-inject "Hello from Kanso Dictate!"
+
+# 5. Render the Settings window offscreen to a PNG (GUI layout evidence, no Screen Recording permission needed)
+swift build --product KansoDictate && .build/debug/KansoDictate --screenshot-settings /tmp/settings.png 720 760
 ```
 
 ---
