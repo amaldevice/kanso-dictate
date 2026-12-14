@@ -71,7 +71,13 @@ public final class SettingsViewModel: ObservableObject {
     }
 
     @Published public var whistleModelStatusText: String = "Checking model…"
+    @Published public var whistleModelStatus: WhistleModelDownloader.ModelStatus?
     @Published public var whistleIsDownloading: Bool = false
+
+    public var whistleDownloadButtonTitle: String {
+        if whistleIsDownloading { return "Downloading…" }
+        return whistleModelStatus == .ready ? "Model Downloaded" : "Download Model Now"
+    }
 
     /// Refreshes Whistle model status by verifying the on-disk file's hash —
     /// a merely present-but-corrupt file reports as invalid, not ready.
@@ -79,6 +85,7 @@ public final class SettingsViewModel: ObservableObject {
         let status = await Task.detached {
             WhistleModelDownloader.modelStatus(config: WhistleConfig())
         }.value
+        whistleModelStatus = status
         switch status {
         case .ready:
             whistleModelStatusText = "Model downloaded and verified (16.9 MB, on this Mac)."
@@ -182,8 +189,7 @@ public struct SettingsView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            Form {
+        Form {
                 Section("Speech-to-Text Provider") {
                     Picker("Provider:", selection: $viewModel.providerMode) {
                         Text("Remote (OpenAI-Compatible)").tag(STTProviderMode.remote)
@@ -315,15 +321,18 @@ public struct SettingsView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .whistle {
-                    Text(viewModel.whistleModelStatusText)
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .task { await viewModel.refreshWhistleModelStatus() }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(viewModel.whistleModelStatusText)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .task { await viewModel.refreshWhistleModelStatus() }
 
-                    Button(viewModel.whistleIsDownloading ? "Downloading…" : "Download Model Now") {
-                        Task { await viewModel.downloadWhistleModel() }
+                        Button(viewModel.whistleDownloadButtonTitle) {
+                            Task { await viewModel.downloadWhistleModel() }
+                        }
+                        .disabled(viewModel.whistleIsDownloading || viewModel.whistleModelStatus == .ready)
                     }
-                    .disabled(viewModel.whistleIsDownloading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     Toggle("Insert text live into the target app", isOn: $viewModel.whistleLiveInsertion)
                         .onChange(of: viewModel.whistleLiveInsertion) { viewModel.save() }
@@ -336,14 +345,17 @@ public struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: viewModel.whistleLanguage) { viewModel.save() }
 
-                    Text("Keywords to favour, one per line (names, places, jargon):")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    TextEditor(text: $viewModel.whistleKeywords)
-                        .font(.body)
-                        .frame(height: 64)
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
-                        .onChange(of: viewModel.whistleKeywords) { viewModel.save() }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Keywords to favour, one per line (names, places, jargon):")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        TextEditor(text: $viewModel.whistleKeywords)
+                            .font(.body)
+                            .frame(height: 64)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
+                            .onChange(of: viewModel.whistleKeywords) { viewModel.save() }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     Text("Runs 100% locally on-device using the Whistle speech model (16.9 MB, CPU). Supports English, German, French, Spanish, Italian, Dutch and Polish only — other languages need WhisperKit or a remote provider.")
                         .font(.caption)
@@ -416,77 +428,80 @@ public struct SettingsView: View {
 
             Section("Permissions") {
                 let permissions = permissionCoordinator.status
-                HStack {
+                VStack(alignment: .leading, spacing: 6) {
                     Label(
                         "Accessibility — \(permissions.isAccessibilityGranted ? "Granted" : "Not Granted")",
                         systemImage: permissions.isAccessibilityGranted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
                     )
                     .foregroundColor(permissions.isAccessibilityGranted ? .green : .orange)
 
-                    Spacer()
-
-                    Button("Refresh Status") {
-                        permissionCoordinator.refreshPermissions()
-                    }
-                    if !permissions.isAccessibilityGranted {
-                        Button("Grant Access") {
-                            _ = EventTapManager.isAccessibilityTrusted(prompt: true)
+                    HStack(spacing: 8) {
+                        Button("Refresh Status") {
                             permissionCoordinator.refreshPermissions()
                         }
-                    }
-                    Button("Open System Settings") {
-                        viewModel.openSystemSettings()
+                        if !permissions.isAccessibilityGranted {
+                            Button("Grant Access") {
+                                _ = EventTapManager.isAccessibilityTrusted(prompt: true)
+                                permissionCoordinator.refreshPermissions()
+                            }
+                        }
+                        Button("Open System Settings") {
+                            viewModel.openSystemSettings()
+                        }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text("Required for controlling apps and synthetic paste. Global hotkey also requires Input Monitoring.")
                     .font(.caption)
                     .foregroundColor(.secondary)
 
-                HStack {
+                VStack(alignment: .leading, spacing: 6) {
                     Label(
                         "Input Monitoring — \(permissions.isInputMonitoringGranted ? "Granted" : "Not Granted")",
                         systemImage: permissions.isInputMonitoringGranted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
                     )
                     .foregroundColor(permissions.isInputMonitoringGranted ? .green : .orange)
 
-                    Spacer()
-
-                    Button("Refresh Status") {
-                        permissionCoordinator.refreshPermissions()
-                    }
-                    if !permissions.isInputMonitoringGranted {
-                        Button("Request Access") {
-                            _ = EventTapManager.requestInputMonitoring()
+                    HStack(spacing: 8) {
+                        Button("Refresh Status") {
                             permissionCoordinator.refreshPermissions()
                         }
-                    }
-                    Button("Open System Settings") {
-                        viewModel.openInputMonitoringSettings()
+                        if !permissions.isInputMonitoringGranted {
+                            Button("Request Access") {
+                                _ = EventTapManager.requestInputMonitoring()
+                                permissionCoordinator.refreshPermissions()
+                            }
+                        }
+                        Button("Open System Settings") {
+                            viewModel.openInputMonitoringSettings()
+                        }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text(permissions.isInputMonitoringGranted ? "Granted — global Option key monitoring is authorized." : "Required to detect Option globally. Enable Kanso Dictate under System Settings → Privacy & Security → Input Monitoring.")
                     .font(.caption)
                     .foregroundColor(.secondary)
 
-                HStack {
+                VStack(alignment: .leading, spacing: 6) {
                     Label(
                         "Microphone — \(permissions.isMicrophoneGranted ? "Granted" : "Not Granted")",
                         systemImage: permissions.isMicrophoneGranted ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
                     )
                     .foregroundColor(permissions.isMicrophoneGranted ? .green : .orange)
 
-                    Spacer()
-
                     if !permissions.isMicrophoneGranted {
-                        Button("Grant Access") {
-                            AVCaptureDevice.requestAccess(for: .audio) { _ in
-                                Task { @MainActor in permissionCoordinator.refreshPermissions() }
+                        HStack(spacing: 8) {
+                            Button("Grant Access") {
+                                AVCaptureDevice.requestAccess(for: .audio) { _ in
+                                    Task { @MainActor in permissionCoordinator.refreshPermissions() }
+                                }
                             }
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text(permissions.isMicrophoneGranted ? "Granted — audio capture ready." : "Required for audio capture. macOS prompts once; if denied, enable in System Settings → Privacy → Microphone.")
                     .font(.caption)
@@ -508,9 +523,8 @@ public struct SettingsView: View {
                 }
             }
         }
-        .padding()
-        }
-        .frame(minWidth: 480, minHeight: 460)
+        .formStyle(.grouped)
+        .frame(minWidth: 520, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
         .onAppear {
             permissionCoordinator.handleViewAppear()
         }

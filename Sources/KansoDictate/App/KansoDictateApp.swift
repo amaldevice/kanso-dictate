@@ -25,6 +25,7 @@ public final class WindowManager: ObservableObject {
             backing: .buffered,
             defer: false
         )
+        window.minSize = NSSize(width: 420, height: 460)
         window.center()
         window.title = "Kanso Dictate - History"
         window.contentView = NSHostingView(rootView: HistoryView(coordinator: coordinator))
@@ -43,12 +44,14 @@ public final class WindowManager: ObservableObject {
         }
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 500, height: 560),
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 680),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
-        window.minSize = NSSize(width: 460, height: 420)
+        // Min size matches SettingsView's minimum frame so the window
+        // cannot shrink below what the grouped form needs.
+        window.minSize = NSSize(width: 520, height: 480)
         window.title = "Kanso Dictate - Settings"
         window.contentView = NSHostingView(rootView: SettingsView(coordinator: activeCoordinator, onHotkeyChanged: { [weak self] trigger in
             self?.hotkeyService?.setTrigger(trigger)

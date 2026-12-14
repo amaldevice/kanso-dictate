@@ -134,6 +134,77 @@ if CommandLine.arguments.contains("--test-mic") {
         }
     }
     RunLoop.main.run()
+} else if let shotIndex = CommandLine.arguments.firstIndex(of: "--screenshot-settings"), shotIndex + 1 < CommandLine.arguments.count {
+    // Diagnostic: render the Settings window offscreen to a PNG so GUI
+    // layout can be verified headlessly (no Screen Recording permission).
+    // Usage: --screenshot-settings <output.png> [width] [height]
+    let outputPath = CommandLine.arguments[shotIndex + 1]
+    let width = shotIndex + 2 < CommandLine.arguments.count ? Double(CommandLine.arguments[shotIndex + 2]) ?? 720 : 720
+    let height = shotIndex + 3 < CommandLine.arguments.count ? Double(CommandLine.arguments[shotIndex + 3]) ?? 980 : 980
+    // The swift-run binary has its own defaults domain; seed the provider
+    // choice from the installed app's so the shot matches the real UI.
+    if let suite = UserDefaults(suiteName: "com.amaldevice.KansoDictate"),
+       let mode = suite.string(forKey: "stt_provider_mode") {
+        UserDefaults.standard.set(mode, forKey: "stt_provider_mode")
+    }
+    Task { @MainActor in
+        let app = NSApplication.shared
+        app.setActivationPolicy(.regular)
+        app.appearance = NSAppearance(named: .darkAqua)
+        let coordinator = DictationCoordinator()
+        let windowManager = WindowManager()
+        windowManager.openSettings(coordinator: coordinator)
+        guard let window = windowManager.settingsWindow, let view = window.contentView else {
+            print("❌ Screenshot failed: Settings window unavailable.")
+            exit(1)
+        }
+        window.setContentSize(NSSize(width: width, height: height))
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        view.wantsLayer = true
+        view.layoutSubtreeIfNeeded()
+        guard let layer = view.layer else {
+            print("❌ Screenshot failed: content view has no layer.")
+            exit(1)
+        }
+        let scale: CGFloat = 2
+        let pixelWidth = Int(view.bounds.width * scale)
+        let pixelHeight = Int(view.bounds.height * scale)
+        guard let context = CGContext(
+            data: nil, width: pixelWidth, height: pixelHeight,
+            bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            print("❌ Screenshot failed: cannot create bitmap context.")
+            exit(1)
+        }
+        context.setFillColor(NSColor.windowBackgroundColor.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight))
+        context.scaleBy(x: scale, y: scale)
+        // CALayer renders with a bottom-left origin; flip vertically so
+        // the bitmap matches the on-screen flipped view.
+        context.translateBy(x: 0, y: view.bounds.height)
+        context.scaleBy(x: 1, y: -1)
+        layer.render(in: context)
+        guard let image = context.makeImage() else {
+            print("❌ Screenshot failed: cannot encode PNG.")
+            exit(1)
+        }
+        let rep = NSBitmapImageRep(cgImage: image)
+        guard let data = rep.representation(using: .png, properties: [:]) else {
+            print("❌ Screenshot failed: cannot encode PNG.")
+            exit(1)
+        }
+        do {
+            try data.write(to: URL(fileURLWithPath: outputPath))
+            print("✔ Settings screenshot written to \(outputPath)")
+            exit(0)
+        } catch {
+            print("❌ Screenshot failed: \(error.localizedDescription)")
+            exit(1)
+        }
+    }
+    RunLoop.main.run()
 } else {
     // Launch MenuBarExtra App
     KansoDictateApp.main()
