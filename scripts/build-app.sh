@@ -1,8 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-CONFIGURATION="${1:-release}"
+# Usage: build-app.sh [debug|release] [--install|--no-install]
+# Installing to /Applications is the default so a plain local build is a
+# one-command install; CI and build-dmg.sh pass --no-install because they
+# only need the packaged bundle under .build/bin.
+CONFIGURATION="release"
+INSTALL=true
+for arg in "$@"; do
+    case "${arg}" in
+        debug|release) CONFIGURATION="${arg}" ;;
+        --install) INSTALL=true ;;
+        --no-install) INSTALL=false ;;
+        *)
+            echo "Usage: $0 [debug|release] [--install|--no-install]" >&2
+            exit 2
+            ;;
+    esac
+done
+
 APP_NAME="Kanso Dictate"
+INSTALL_DIR="/Applications"
 BUNDLE_DIR=".build/bin/${APP_NAME}.app"
 
 # macOS TCC ties privacy grants (Accessibility, Input Monitoring, Microphone)
@@ -53,5 +71,12 @@ fi
 codesign --force --sign "${SIGNER}" ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} \
     --entitlements "Sources/KansoDictate/Resources/KansoDictate.entitlements" \
     "${BUNDLE_DIR}"
+
+if [[ "${INSTALL}" == true ]]; then
+    echo "==> Installing ${APP_NAME}.app to ${INSTALL_DIR}..."
+    rm -rf "${INSTALL_DIR}/${APP_NAME}.app"
+    cp -R "${BUNDLE_DIR}" "${INSTALL_DIR}/${APP_NAME}.app"
+    echo "==> Successfully installed ${INSTALL_DIR}/${APP_NAME}.app"
+fi
 
 echo "==> Successfully packaged ${BUNDLE_DIR}"

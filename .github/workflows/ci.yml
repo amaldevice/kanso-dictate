@@ -26,4 +26,4 @@ jobs:
         run: swift run KansoCoreTests
 
       - name: Build and package macOS .app bundle
-        run: ./scripts/build-app.sh debug
+        run: ./scripts/build-app.sh debug --no-install

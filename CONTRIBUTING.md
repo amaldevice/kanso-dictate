@@ -12,7 +12,7 @@ git clone https://github.com/amaldevice/kanso-dictate.git
 cd kanso-dictate
 
 # Build optimized release binary and install to /Applications
-./scripts/build-app.sh release && rm -rf "/Applications/Kanso Dictate.app" && cp -R ".build/bin/Kanso Dictate.app" /Applications/
+./scripts/build-app.sh release
 
 # Launch the app
 open "/Applications/Kanso Dictate.app"

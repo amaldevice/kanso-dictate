@@ -19,7 +19,7 @@ STAGING=".build/dmg-staging"
 IDENTITY="${KANSO_CODESIGN_IDENTITY:-}"
 
 echo "==> Building app (${CONFIGURATION})..."
-./scripts/build-app.sh "${CONFIGURATION}"
+./scripts/build-app.sh "${CONFIGURATION}" --no-install
 
 echo "==> Staging DMG contents..."
 rm -rf "${STAGING}"
