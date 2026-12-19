@@ -108,6 +108,7 @@ public final class AudioRecorder: @unchecked Sendable {
     private var _state: AudioRecorderState = .idle
     private let targetSampleRate: Double = 16_000.0
     private var chunkContinuation: AsyncStream<[Float]>.Continuation?
+    private var chunkStreamGeneration: UInt64 = 0
     private var chunkBuffer: [Float] = []
     private var chunkSize: Int = 16_000
     private var _emittedChunkCount: Int = 0
@@ -123,26 +124,33 @@ public final class AudioRecorder: @unchecked Sendable {
     /// flushing any partial chunk), so each dictation gets a fresh stream.
     public func makeChunkStream(chunkSize: Int = 16_000) -> AsyncStream<[Float]> {
         var previous: AsyncStream<[Float]>.Continuation?
-        lock.withLock {
+        let streamGeneration: UInt64 = lock.withLock {
             previous = chunkContinuation
             chunkContinuation = nil
+            chunkStreamGeneration &+= 1
             self.chunkSize = max(1, chunkSize)
             chunkBuffer.removeAll(keepingCapacity: true)
+            return chunkStreamGeneration
         }
         previous?.finish()
         return AsyncStream { continuation in
             continuation.onTermination = { [weak self] _ in
-                self?.handleChunkConsumerTermination()
+                self?.handleChunkConsumerTermination(generation: streamGeneration)
             }
-            self.lock.withLock { self.chunkContinuation = continuation }
+            self.lock.withLock {
+                if self.chunkStreamGeneration == streamGeneration {
+                    self.chunkContinuation = continuation
+                }
+            }
         }
     }
 
-    /// Consumer went away mid-recording (loop error/cancel): detach so the
-    /// tap stops accumulating chunks nobody will read. Batch capture via
-    /// `accumulatedSamples` is unaffected.
-    private func handleChunkConsumerTermination() {
+    /// Consumer went away mid-recording (loop error/cancel): detach only if
+    /// this termination belongs to the currently installed stream generation,
+    /// so a delayed `onTermination` from an older stream cannot kill a newer one.
+    private func handleChunkConsumerTermination(generation: UInt64) {
         lock.withLock {
+            guard chunkStreamGeneration == generation else { return }
             chunkContinuation = nil
             chunkBuffer.removeAll(keepingCapacity: false)
         }

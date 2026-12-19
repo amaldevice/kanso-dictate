@@ -235,6 +235,7 @@ public final class LiveTextInjectorSession: @unchecked Sendable {
     private let lock = NSLock()
     private var lastStagedChangeCount: Int?
     private var finished = false
+    private var restored = false
 
     init(
         injector: TextInjector,
@@ -271,8 +272,8 @@ public final class LiveTextInjectorSession: @unchecked Sendable {
         return .inserted
     }
 
-    /// Claims finish exactly once; returns the staged change count to restore
-    /// against, or nil when already finished or nothing was ever staged.
+    /// Claims finish exactly once; returns the staged change count if
+    /// something was staged and not yet restored.
     private func claimFinish() -> Int? {
         lock.withLock {
             if finished { return nil }
@@ -281,29 +282,51 @@ public final class LiveTextInjectorSession: @unchecked Sendable {
         }
     }
 
-    /// Schedules the clipboard restore after the injector's grace delay (so
-    /// the target app can consume the final paste first, like `inject()`).
-    /// Fire-and-forget variant used on supersede/micro-tap cleanup paths.
-    public func finish() {
-        guard let stagedChangeCount = claimFinish() else { return }
-        let delayMs = injector.restoreDelayMs
-        let snapshot = self.snapshot
-        let pasteboard = self.pasteboard
-        Task {
-            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
-            TextInjector.restoreSnapshot(snapshot, to: pasteboard, expectedChangeCount: stagedChangeCount)
+    /// Claims clipboard restore exactly once, even if `finish()` or
+    /// `finishAndWait()` already marked the session finished and is sleeping.
+    private func claimRestore() -> Int? {
+        lock.withLock {
+            if restored { return nil }
+            restored = true
+            return lastStagedChangeCount
         }
     }
 
-    /// Like `finish()` but awaits the grace delay and restore — used on the
-    /// normal release path so the clipboard is settled before the next cycle.
-    public func finishAndWait() async {
-        guard let stagedChangeCount = claimFinish() else { return }
-        try? await Task.sleep(nanoseconds: injector.restoreDelayMs * 1_000_000)
+    private func restoreIfNeeded() {
+        guard let stagedChangeCount = claimRestore() else { return }
         TextInjector.restoreSnapshot(
             snapshot,
             to: pasteboard,
             expectedChangeCount: stagedChangeCount
         )
+    }
+
+    /// Schedules the clipboard restore after the injector's grace delay (so
+    /// the target app can consume the final paste first, like `inject()`).
+    /// Fire-and-forget variant used on supersede/micro-tap cleanup paths.
+    public func finish() {
+        guard claimFinish() != nil else { return }
+        let delayMs = injector.restoreDelayMs
+        Task {
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            self.restoreIfNeeded()
+        }
+    }
+
+    /// Stops accepting appends and restores the clipboard synchronously without
+    /// sleeping, even if `finish()` / `finishAndWait()` already entered its
+    /// grace delay. Used on supersede/cancel/reset paths so the next dictation
+    /// cycle never snapshots a still-staged transient delta.
+    public func finishImmediately() {
+        _ = claimFinish()
+        restoreIfNeeded()
+    }
+
+    /// Like `finish()` but awaits the grace delay and restore — used on the
+    /// normal release path so the clipboard is settled before the next cycle.
+    public func finishAndWait() async {
+        guard claimFinish() != nil else { return }
+        try? await Task.sleep(nanoseconds: injector.restoreDelayMs * 1_000_000)
+        restoreIfNeeded()
     }
 }

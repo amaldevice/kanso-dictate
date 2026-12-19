@@ -6,6 +6,7 @@ func runLiveInsertionTests() async throws {
     try await testLiveSessionStagesDeltasAndRestoresClipboard()
     try await testLiveSessionPreservesMidSessionUserCopy()
     try await testLiveSessionFocusGuard()
+    try await testLiveSessionFinishImmediatelyRestoresOriginalBeforeNextSession()
     testJoinedTranscriptRules()
     try testHistoryRecordIncompleteDecoding()
     print("✔ LiveTextInjectorSession staging, restore, focus guard, and history flag verified")
@@ -113,6 +114,45 @@ private func testLiveSessionFocusGuard() async throws {
 
     await session.finishAndWait()
     assert(pasteboard.string(forType: .string) == "ORIGINAL")
+}
+
+private func testLiveSessionFinishImmediatelyRestoresOriginalBeforeNextSession() async throws {
+    let pasteboard = makeUniquePasteboard()
+    pasteboard.clearContents()
+    pasteboard.setString("ORIGINAL", forType: .string)
+
+    let frontmost = LockedBox<pid_t?>(100)
+    // Use the real default 200ms restore delay so an async finish() would leave
+    // the transient delta on the pasteboard when the next session snapshots it.
+    let injector = TextInjector(restoreDelayMs: 200, pasteboard: pasteboard, frontmostPIDProvider: { frontmost.value })
+
+    let s1 = injector.beginLiveSession()
+    _ = try s1.append("delta1")
+    assert(pasteboard.string(forType: .string) == "delta1")
+
+    // Supersede path (DictationCoordinator.resetLivePreview): must restore synchronously
+    // before s2 snapshots the pasteboard.
+    s1.finishImmediately()
+    assert(
+        pasteboard.string(forType: .string) == "ORIGINAL",
+        "finishImmediately() must restore ORIGINAL synchronously, got \(pasteboard.string(forType: .string) ?? "nil")"
+    )
+
+    let s2 = injector.beginLiveSession()
+    _ = try s2.append("delta2")
+    // Even if finish() already entered its 200ms grace delay, finishImmediately()
+    // must still restore synchronously and leave the later Task as a no-op.
+    s2.finish()
+    s2.finishImmediately()
+    assert(
+        pasteboard.string(forType: .string) == "ORIGINAL",
+        "finishImmediately() after finish() must restore ORIGINAL synchronously, got \(pasteboard.string(forType: .string) ?? "nil")"
+    )
+    try? await Task.sleep(nanoseconds: 250_000_000)
+    assert(
+        pasteboard.string(forType: .string) == "ORIGINAL",
+        "After delayed Task finishes, ORIGINAL must still be restored, got \(pasteboard.string(forType: .string) ?? "nil")"
+    )
 }
 
 private func testJoinedTranscriptRules() {

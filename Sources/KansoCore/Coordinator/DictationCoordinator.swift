@@ -332,10 +332,10 @@ public final class DictationCoordinator: ObservableObject {
 
     private func resetLivePreview() {
         liveSessionNearLimit = false
-        // Synchronously claim clipboard ownership back before any new cycle
+        // Synchronously restore clipboard ownership before any new cycle
         // or one-shot injection can snapshot a still-staged delta as the
-        // user's original clipboard. Scheduled restore is changeCount-guarded.
-        liveInsertionSession?.finish()
+        // user's original clipboard. Restore is changeCount-guarded.
+        liveInsertionSession?.finishImmediately()
         liveCommittedText = ""
         livePendingText = ""
         liveInsertedText = ""
@@ -407,7 +407,7 @@ public final class DictationCoordinator: ObservableObject {
             // teardown in the normal flow; here the generation moved on, so
             // restore the clipboard from the loop itself.
             if let insertionSession, self.pipelineGeneration != generation {
-                insertionSession.finish()
+                insertionSession.finishImmediately()
                 if self.liveInsertionSession === insertionSession {
                     self.liveInsertionSession = nil
                 }

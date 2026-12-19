@@ -384,4 +384,37 @@ func runAudioRecorderStateTests() async {
         assertionFailure("Unexpected error in Slice 5: \(error)")
     }
     print("✔ AudioRecorder chunk stream emission, flush, and session isolation verified")
+
+    // Slice 6: Replacing an active chunk stream must not let the old stream's
+    // async onTermination callback detach or clear the new stream.
+    do {
+        let engine = MockAudioCaptureEngine()
+        let recorder = AudioRecorder(engine: engine)
+        let oldStream = recorder.makeChunkStream(chunkSize: 2)
+        let newStream = recorder.makeChunkStream(chunkSize: 2)
+
+        // Drain oldStream (already finished) and yield briefly so its async
+        // onTermination callback runs before newStream emits chunks.
+        for await _ in oldStream {}
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        let collector = Task { () -> [[Float]] in
+            var chunks: [[Float]] = []
+            for await chunk in newStream { chunks.append(chunk) }
+            return chunks
+        }
+
+        try recorder.startRecording()
+        engine.emitBuffer(samples: [10, 20, 30, 40])
+        _ = try recorder.stopRecording()
+
+        let received = await collector.value
+        assert(
+            received == [[10, 20], [30, 40]],
+            "Stale onTermination detached new chunk stream; got \(received)"
+        )
+    } catch {
+        assertionFailure("Unexpected error in Slice 6: \(error)")
+    }
+    print("✔ AudioRecorder stale onTermination generation guard verified")
 }
