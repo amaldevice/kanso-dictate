@@ -25,7 +25,7 @@ fi
 
 # 1. Check for unresolved merge conflict markers
 CONFLICT_FILES=$(echo "$TARGET_FILES" | while read -r f; do
-    if [ -f "$f" ] && grep -En "^(<<<<<<<|=======|>>>>>>>)" "$f" >/dev/null 2>&1; then
+    if [ -f "$f" ] && grep -En "^(<<<<<<<|=======$|>>>>>>>)" "$f" >/dev/null 2>&1; then
         echo "$f"
     fi
 done)
