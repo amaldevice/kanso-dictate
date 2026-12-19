@@ -1,0 +1,26 @@
+name: formal-verify
+
+on:
+  pull_request:
+    paths:
+      - 'Sources/KansoCore/Coordinator/DictationCoordinator.swift'
+      - 'Sources/KansoCore/Injection/TextInjector.swift'
+      - 'Sources/KansoCore/Audio/AudioRecorder.swift'
+      - 'Sources/KansoCore/Engines/WhistleEngine.swift'
+      - 'Sources/KansoCore/Hotkey/EventTapManager.swift'
+      - '.agents/skills/verify-*/**'
+      - '.agents/skills/statechart/**'
+      - 'scripts/verify-formal.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tla:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jdx/mise-action@v2
+      - name: Run TLA+ verification skills
+        run: bash scripts/verify-formal.sh
