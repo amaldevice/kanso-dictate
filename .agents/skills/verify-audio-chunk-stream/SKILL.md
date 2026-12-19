@@ -11,7 +11,7 @@ Checks whether a stale `AsyncStream.Continuation.onTermination` callback from a 
 
 1. **`StaleTerminationNeverKillsActiveStream`** — An older stream's async `onTermination` callback never clears `chunkContinuation` or `chunkBuffer` while a newer stream is installed.
    - *Harm if broken:* Live preview / live insertion for the new dictation silently stops receiving audio chunks even though recording continues.
-   - *Status at sync commit:* **Known finding (fails at sync commit `b9ffeda`)** — `makeChunkStream()` calls `previous?.finish()` then installs the new `chunkContinuation`, and `handleChunkConsumerTermination()` clears `chunkContinuation` unconditionally without checking continuation identity or a generation token.
+   - *Status at sync commit:* **Holds** (`makeChunkStream()` increments `chunkStreamGeneration`, and `handleChunkConsumerTermination(generation:)` ignores callbacks from older generations).
 
 ## Coverage record
 

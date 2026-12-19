@@ -62,30 +62,37 @@ Init ==
 
 (*
  * DictationCoordinator.startDictation() -> resetLivePreview() -> beginLiveSession()
- * If a previous session is still referenced by currentSess, resetLivePreview() calls
- * liveInsertionSession?.finish() which schedules an ASYNC restore Task (after
- * restoreDelayMs = 200ms) instead of restoring synchronously.
+ * If a previous session is still referenced (either still active/paused or
+ * awaiting finishAndWait()'s grace delay), resetLivePreview() calls
+ * liveInsertionSession?.finishImmediately(), which uses claimRestore() to
+ * restore synchronously (changeCount-guarded) before the new session snapshots.
  *)
 StartSession ==
     /\ nextSess \in Sessions
     /\ LET s == nextSess
            prev == currentSess
-       IN /\ sessState' = [x \in Sessions |->
+           prevNeedsRestore == (prev \in Sessions /\ sessState[prev] \in {"active", "paused"} /\ sessStagedChange[prev] # -1)
+           dormant == {x \in Sessions : pendingRestore[x] = TRUE /\ sessStagedChange[x] # -1}
+           toCheck == IF prevNeedsRestore THEN prev ELSE IF dormant # {} THEN CHOOSE x \in dormant : TRUE ELSE 0
+           prevRestores == toCheck \in Sessions /\ pbChange = sessStagedChange[toCheck]
+           newContent == IF prevRestores THEN sessSnap[toCheck] ELSE pbContent
+           newChange  == IF prevRestores THEN pbChange + 1 ELSE pbChange
+       IN /\ pbContent' = newContent
+          /\ pbChange' = newChange
+          /\ sessState' = [x \in Sessions |->
               IF x = s THEN "active"
               ELSE IF x = prev /\ sessState[x] \in {"active", "paused"} THEN "finished"
               ELSE sessState[x]]
           /\ pendingRestore' = [x \in Sessions |->
-              IF x = prev /\ sessState[x] \in {"active", "paused"} /\ sessStagedChange[x] # -1
-              THEN TRUE
-              ELSE pendingRestore[x]]
-          /\ sessSnap' = [sessSnap EXCEPT ![s] = pbContent]
-          /\ sessInitChange' = [sessInitChange EXCEPT ![s] = pbChange]
+              IF x = prev \/ x = toCheck THEN FALSE ELSE pendingRestore[x]]
+          /\ sessSnap' = [sessSnap EXCEPT ![s] = newContent]
+          /\ sessInitChange' = [sessInitChange EXCEPT ![s] = newChange]
           /\ sessStagedChange' = [sessStagedChange EXCEPT ![s] = -1]
           /\ sessTarget' = [sessTarget EXCEPT ![s] = frontmost]
           /\ currentSess' = s
           /\ nextSess' = s + 1
-    /\ UNCHANGED <<pbContent, pbChange, frontmost, userCopied, copySession,
-                   pastedWrongApp, clobberedUserCopy>>
+          /\ clobberedUserCopy' = (clobberedUserCopy \/ (prevRestores /\ pbContent = "userCopy"))
+    /\ UNCHANGED <<frontmost, userCopied, copySession, pastedWrongApp>>
 
 (*
  * LiveTextInjectorSession.append(delta)

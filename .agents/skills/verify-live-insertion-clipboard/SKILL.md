@@ -17,10 +17,10 @@ This skill runs a TLA+ model check against the clipboard ownership protocol shar
    - *Status at sync commit:* **Holds**.
 3. **`NoTransientDeltaSnapshot`** — A new live-insertion session never snapshots a previous session's transient dictated delta as the user's original clipboard.
    - *Harm if broken:* The next session treats a temporary dictation fragment as the user's real clipboard.
-   - *Status at sync commit:* **Known finding (fails at sync commit `b9ffeda`)** — 3-step path: S1 starts, S1 appends `delta1`, S2 starts immediately after `resetLivePreview()` calls fire-and-forget `finish()` (which sleeps `restoreDelayMs = 200` ms instead of restoring synchronously).
+   - *Status at sync commit:* **Holds** (`resetLivePreview()` calls `finishImmediately()` to restore synchronously before the next session snapshots).
 4. **`OriginalRestoredWhenIdle`** — When all sessions and pending restore tasks finish and the user did not copy anything mid-session, the clipboard holds the original content, never a leftover transient delta.
    - *Harm if broken:* The user's original clipboard is permanently lost and replaced with `delta1`.
-   - *Status at sync commit:* **Known finding (fails at sync commit `b9ffeda`)** — 7-step path, reproduced against unmodified `Sources/KansoCore/Injection/TextInjector.swift`.
+   - *Status at sync commit:* **Holds**.
 
 ## Coverage record
 

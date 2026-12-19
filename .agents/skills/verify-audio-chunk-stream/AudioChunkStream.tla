@@ -63,17 +63,20 @@ FinishCurrentStream ==
     /\ UNCHANGED <<nextStream, killedNewStream>>
 
 (*
- * Async AsyncStream.Continuation.onTermination fires handleChunkConsumerTermination():
- * unconditionally clears chunkContinuation and chunkBuffer WITHOUT checking
- * which continuation terminated.
+ * Async AsyncStream.Continuation.onTermination fires
+ * handleChunkConsumerTermination(generation:):
+ * clears chunkContinuation and chunkBuffer ONLY if the terminating stream's
+ * generation still matches chunkStreamGeneration (i.e. activeStream = s).
  *)
 RunOnTermination(s) ==
     /\ s \in Streams
     /\ pendingTerm[s] = TRUE
     /\ pendingTerm' = [pendingTerm EXCEPT ![s] = FALSE]
-    /\ killedNewStream' = (killedNewStream \/ (activeStream # 0 /\ activeStream # s))
-    /\ activeStream' = 0
-    /\ bufferHasData' = FALSE
+    /\ IF activeStream = s
+       THEN /\ activeStream' = 0
+            /\ bufferHasData' = FALSE
+            /\ UNCHANGED killedNewStream
+       ELSE UNCHANGED <<activeStream, bufferHasData, killedNewStream>>
     /\ UNCHANGED nextStream
 
 Done ==

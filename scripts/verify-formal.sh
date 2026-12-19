@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
 # Run every repo TLA+ verification skill.
-# Known findings at sync commit b9ffeda run non-blockingly so CI still surfaces
-# their reports without weakening invariants. Spec/tooling errors (exit >= 2)
-# always fail the job. Move each skill to the strict loop once its finding is fixed.
+# Passing skills run strictly (any failure fails CI).
+# Remaining known findings run non-blockingly so CI still surfaces their
+# reports without weakening invariants; spec/tooling errors (exit >= 2) always fail.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
+strict_skills=(
+  "live-insertion-clipboard"
+  "audio-chunk-stream"
+)
+
+for s in "${strict_skills[@]}"; do
+  echo "== verify-$s"
+  bash ".agents/skills/verify-$s/run.sh"
+done
+
 known_findings=(
-  "live-insertion-clipboard:NoTransientDeltaSnapshot, OriginalRestoredWhenIdle"
-  "audio-chunk-stream:StaleTerminationNeverKillsActiveStream"
   "whistle-actor:NoUnloadDuringProcess"
   "engine-switch-live:NoDuplicatePasteAfterEngineSwitch"
   "event-tap-lifecycle:ObserverMatchesLifecycleWhenQuiescent"
