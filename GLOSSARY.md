@@ -26,7 +26,7 @@ The polymorphic transcription abstraction interface that consumes 16kHz mono aud
 A speech-to-text implementation running entirely on-device, either via `WhisperKit` (CoreML / Apple Silicon Neural Engine) or via `Whistle` (Cactus Compute's 16.9 MB CPU model; seven languages: en, de, fr, es, it, nl, pl).
 
 ### Live Streaming STT Engine
-A Local STT Engine that also conforms to the live-streaming capability: it transcribes recorder chunks (1 s of 16 kHz mono) while recording is in progress and returns committed deltas plus a pending tail per chunk. Currently `Whistle` (preview and live insertion) and `Deepgram` (preview only; the batch transcript still pastes on release) implement it; batch-only engines (WhisperKit, other remote providers) are unaffected.
+A Local STT Engine that also conforms to the live-streaming capability: it transcribes recorder chunks (1 s of 16 kHz mono) while recording is in progress and returns committed deltas plus a pending tail per chunk. Currently `Whistle` (preview and live insertion), `Deepgram` (preview only; the batch transcript still pastes on release), and `Cloudflare` (Deepgram Nova-3 over the Workers AI realtime WebSocket route, reusing the Deepgram adapter; preview mode still pastes the Whisper batch transcript on release, so preview and pasted wording can differ) implement it; batch-only engines (WhisperKit, other remote providers) are unaffected.
 
 ### Live Preview
 The in-HUD rendering of a live session's committed text (append-only, primary styling) and pending tail (dimmed/italic) while the user is still holding Push-To-Talk. With live insertion off, preview text is never inserted into the target app and the pasted text comes from a full batch transcription of the same audio on release.
