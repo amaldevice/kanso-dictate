@@ -202,6 +202,8 @@ public final class EventTapManager: @unchecked Sendable {
     private var _onKeyDown: (@Sendable () -> Void)?
     private var _onKeyUp: (@Sendable () -> Void)?
     private var _onLifecycleStateChange: (@Sendable (EventTapLifecycleState) -> Void)?
+    private var pendingLifecycleEvents: [EventTapLifecycleState] = []
+    private var isDeliveringLifecycle = false
 
     public var lifecycleState: EventTapLifecycleState {
         lock.lock()
@@ -324,7 +326,7 @@ public final class EventTapManager: @unchecked Sendable {
         _keyPressState = .released
         let stateChanged = (_lifecycleState != .stopped)
         _lifecycleState = .stopped
-        let observer = _onLifecycleStateChange
+        let shouldDrainLifecycle = stateChanged ? enqueueLifecycleLocked(.stopped) : false
         let keyUpCallback = wasPressed ? _onKeyUp : nil
         lock.unlock()
 
@@ -332,8 +334,8 @@ public final class EventTapManager: @unchecked Sendable {
         session?.disable()
         stopLoop?()
         keyUpCallback?()
-        if stateChanged {
-            observer?(.stopped)
+        if shouldDrainLifecycle {
+            drainLifecycleQueue()
         }
     }
 
@@ -454,12 +456,12 @@ public final class EventTapManager: @unchecked Sendable {
         stopRunLoop = nil
         let changed = (_lifecycleState != .starting)
         _lifecycleState = .starting
-        let observer = _onLifecycleStateChange
+        let shouldDrainLifecycle = changed ? enqueueLifecycleLocked(.starting) : false
         lock.unlock()
 
         cancel?()
-        if changed {
-            observer?(.starting)
+        if shouldDrainLifecycle {
+            drainLifecycleQueue()
         }
 
         environment.scheduleWorker { [weak self] in
@@ -481,10 +483,10 @@ public final class EventTapManager: @unchecked Sendable {
                 self?.retryPermissionCheck(expectedGeneration: waitingGeneration)
             }
         }
-        let observer = _onLifecycleStateChange
+        let shouldDrainLifecycle = changed ? enqueueLifecycleLocked(.waitingForPermission) : false
         lock.unlock()
-        if changed {
-            observer?(.waitingForPermission)
+        if shouldDrainLifecycle {
+            drainLifecycleQueue()
         }
         return false
     }
@@ -515,13 +517,40 @@ public final class EventTapManager: @unchecked Sendable {
         stopRunLoop = stopLoop
         let changed = (_lifecycleState != .running)
         _lifecycleState = .running
-        let observer = _onLifecycleStateChange
+        let shouldDrainLifecycle = changed ? enqueueLifecycleLocked(.running) : false
         lock.unlock()
 
-        if changed {
-            observer?(.running)
+        if shouldDrainLifecycle {
+            drainLifecycleQueue()
         }
         session.run()
+    }
+
+    /// Enqueues a lifecycle transition while `lock` is held. Returns `true`
+    /// iff this caller should drain the FIFO queue outside `lock`, guaranteeing
+    /// strict transition order without risking re-entrant observer deadlock.
+    private func enqueueLifecycleLocked(_ state: EventTapLifecycleState) -> Bool {
+        pendingLifecycleEvents.append(state)
+        if isDeliveringLifecycle {
+            return false
+        }
+        isDeliveringLifecycle = true
+        return true
+    }
+
+    private func drainLifecycleQueue() {
+        while true {
+            lock.lock()
+            guard !pendingLifecycleEvents.isEmpty else {
+                isDeliveringLifecycle = false
+                lock.unlock()
+                return
+            }
+            let next = pendingLifecycleEvents.removeFirst()
+            let observer = _onLifecycleStateChange
+            lock.unlock()
+            observer?(next)
+        }
     }
 
     /// Physical state of the configured trigger. Single-side modes read ONLY the

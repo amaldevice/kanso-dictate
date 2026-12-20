@@ -269,6 +269,8 @@ public actor WhistleTranscriptionActor {
     private var activeStreamSession: (any LiveStreamSession)?
     private var activeStreamID: UUID?
     private var pendingStreamCreationID: UUID?
+    private var activeProcessCount: Int = 0
+    private var drainWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(runtimeLoader: RuntimeLoader? = nil) {
         self.runtimeLoader = runtimeLoader ?? Self.defaultRuntimeLoader
@@ -378,6 +380,28 @@ public actor WhistleTranscriptionActor {
         return WhistleActorStreamSession(actor: self, id: id)
     }
 
+    private func beginProcessCall() {
+        activeProcessCount += 1
+    }
+
+    private func endProcessCall() {
+        activeProcessCount -= 1
+        if activeProcessCount == 0 && !drainWaiters.isEmpty {
+            let waiters = drainWaiters
+            drainWaiters.removeAll(keepingCapacity: false)
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+    }
+
+    private func waitForActiveProcesses() async {
+        guard activeProcessCount > 0 else { return }
+        await withCheckedContinuation { continuation in
+            drainWaiters.append(continuation)
+        }
+    }
+
     func processStreamChunk(id: UUID, chunk: [Float]) async throws -> LiveStreamStep {
         guard let session = activeStreamSession, activeStreamID == id else {
             throw WhistleTranscriberError.notInitialized
@@ -385,6 +409,8 @@ public actor WhistleTranscriptionActor {
         guard !chunk.isEmpty else {
             throw STTError.emptyAudioData
         }
+        beginProcessCall()
+        defer { endProcessCall() }
         return try await session.process(chunk: chunk)
     }
 
@@ -407,10 +433,12 @@ public actor WhistleTranscriptionActor {
         case .ready(let runtime):
             state = .uninitialized
             pendingStreamCreationID = nil
-            if let activeStreamSession {
-                self.activeStreamSession = nil
-                activeStreamID = nil
-                _ = try? await activeStreamSession.stop()
+            let streamToStop = activeStreamSession
+            activeStreamSession = nil
+            activeStreamID = nil
+            await waitForActiveProcesses()
+            if let streamToStop {
+                _ = try? await streamToStop.stop()
             }
             await runtime.unloadModels()
         }

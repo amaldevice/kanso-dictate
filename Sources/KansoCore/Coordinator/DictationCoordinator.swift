@@ -75,6 +75,7 @@ public final class DictationCoordinator: ObservableObject {
     private var liveInsertionSession: LiveTextInjectorSession?
     private var liveFocusLost: Bool = false
     private var recordingWatchdogTask: Task<Void, Never>?
+    private var pendingEngine: (any SpeechToTextEngine)?
 
     public init(
         recorder: any AudioRecordingService = AudioRecorder(),
@@ -114,6 +115,17 @@ public final class DictationCoordinator: ObservableObject {
     /// finishes through the batch path on stop.
     public func setEngine(_ newEngine: any SpeechToTextEngine) {
         let identifierChanged = newEngine.identifier != activeEngine.identifier
+        // If live insertion already pasted text into the target app, defer the
+        // switch until this session finishes so the batch path cannot re-paste
+        // the entire recording on top of already-inserted deltas.
+        if liveLoopTask != nil,
+           identifierChanged,
+           liveInsertionSession != nil,
+           !liveInsertedText.isEmpty {
+            pendingEngine = newEngine
+            return
+        }
+        pendingEngine = nil
         activeEngine = newEngine
         if liveLoopTask != nil, identifierChanged {
             pipelineGeneration &+= 1
@@ -123,6 +135,13 @@ public final class DictationCoordinator: ObservableObject {
             if state == .recording {
                 startRecordingWatchdog(generation: pipelineGeneration)
             }
+        }
+    }
+
+    private func applyPendingEngine() {
+        if let pending = pendingEngine {
+            pendingEngine = nil
+            activeEngine = pending
         }
     }
 
@@ -239,6 +258,7 @@ public final class DictationCoordinator: ObservableObject {
         guard state != .recording else { return }
         let generation = invalidatePipeline()
         resetLivePreview()
+        applyPendingEngine()
 
         if recorder.isRecording {
             _ = try? recorder.stopRecording()
@@ -625,6 +645,7 @@ public final class DictationCoordinator: ObservableObject {
                 )
             }
             resetLivePreview()
+            applyPendingEngine()
             pipelineTask = nil
             state = .error("Live transcription failed: \(failure.localizedDescription)")
             return
@@ -641,6 +662,7 @@ public final class DictationCoordinator: ObservableObject {
                 )
             }
             resetLivePreview()
+            applyPendingEngine()
             pipelineTask = nil
             state = .error("Live insertion failed: \(insertionFailure.localizedDescription)")
             return
@@ -660,6 +682,7 @@ public final class DictationCoordinator: ObservableObject {
                 "Live insertion paused: another app came to the front or the clipboard changed. The full text was saved to history."
             )
             resetLivePreview()
+            applyPendingEngine()
             pipelineTask = nil
             state = .idle
             return
@@ -675,6 +698,7 @@ public final class DictationCoordinator: ObservableObject {
             )
         }
         resetLivePreview()
+        applyPendingEngine()
         pipelineTask = nil
         state = .idle
     }

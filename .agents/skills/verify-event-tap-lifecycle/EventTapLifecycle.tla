@@ -1,38 +1,34 @@
 ---------------------- MODULE EventTapLifecycle ----------------------
 (*
  * TLA+ model of EventTapManager lifecycle state transitions, key-press reset,
- * and unlocked onLifecycleStateChange observer notifications.
+ * and FIFO-serialized unlocked onLifecycleStateChange observer notifications.
  *
  * Maps to:
  *   - Sources/KansoCore/Hotkey/EventTapManager.swift
  *       startInternal(expectedWaitingGeneration:), stop(),
- *       runWorker(session:generation:), processFlagsChanged(keyCode:flags:)
+ *       runWorker(session:generation:), processFlagsChanged(keyCode:flags:),
+ *       enqueueLifecycleLocked(_:), drainLifecycleQueue()
  *
  * Bound: 1 start -> stop cycle (plus optional worker start), 1 key press.
  *)
-EXTENDS Naturals, Integers
+EXTENDS Naturals, Integers, Sequences
 
 VARIABLES
     lifecycle,         \* "stopped" | "starting" | "running"
     keyState,          \* "released" | "pressed"
     startedOnce,       \* TRUE after start() was invoked
     stoppedOnce,       \* TRUE after stop() was invoked
-    pendingStartObs,   \* TRUE if start()'s unlocked observer?(.starting) has not fired yet
-    pendingRunObs,     \* TRUE if runWorker()'s unlocked observer?(.running) has not fired yet
-    pendingStopObs,    \* TRUE if stop()'s unlocked observer?(.stopped) has not fired yet
+    obsQueue,          \* FIFO queue of EventTapLifecycleState notifications
     lastObserved       \* Last state delivered to onLifecycleStateChange
 
-vars == <<lifecycle, keyState, startedOnce, stoppedOnce,
-          pendingStartObs, pendingRunObs, pendingStopObs, lastObserved>>
+vars == <<lifecycle, keyState, startedOnce, stoppedOnce, obsQueue, lastObserved>>
 
 Init ==
     /\ lifecycle = "stopped"
     /\ keyState = "released"
     /\ startedOnce = FALSE
     /\ stoppedOnce = FALSE
-    /\ pendingStartObs = FALSE
-    /\ pendingRunObs = FALSE
-    /\ pendingStopObs = FALSE
+    /\ obsQueue = <<>>
     /\ lastObserved = "stopped"
 
 Start ==
@@ -40,14 +36,14 @@ Start ==
     /\ startedOnce = FALSE
     /\ lifecycle' = "starting"
     /\ startedOnce' = TRUE
-    /\ pendingStartObs' = TRUE
-    /\ UNCHANGED <<keyState, stoppedOnce, pendingRunObs, pendingStopObs, lastObserved>>
+    /\ obsQueue' = Append(obsQueue, "starting")
+    /\ UNCHANGED <<keyState, stoppedOnce, lastObserved>>
 
 RunWorker ==
     /\ lifecycle = "starting"
     /\ lifecycle' = "running"
-    /\ pendingRunObs' = TRUE
-    /\ UNCHANGED <<keyState, startedOnce, stoppedOnce, pendingStartObs, pendingStopObs, lastObserved>>
+    /\ obsQueue' = Append(obsQueue, "running")
+    /\ UNCHANGED <<keyState, startedOnce, stoppedOnce, lastObserved>>
 
 Stop ==
     /\ lifecycle \in {"starting", "running"}
@@ -55,44 +51,30 @@ Stop ==
     /\ lifecycle' = "stopped"
     /\ keyState' = "released"
     /\ stoppedOnce' = TRUE
-    /\ pendingStopObs' = TRUE
-    /\ UNCHANGED <<startedOnce, pendingStartObs, pendingRunObs, lastObserved>>
+    /\ obsQueue' = Append(obsQueue, "stopped")
+    /\ UNCHANGED <<startedOnce, lastObserved>>
 
 KeyDown ==
     /\ lifecycle = "running"
     /\ keyState = "released"
     /\ keyState' = "pressed"
-    /\ UNCHANGED <<lifecycle, startedOnce, stoppedOnce, pendingStartObs, pendingRunObs, pendingStopObs, lastObserved>>
+    /\ UNCHANGED <<lifecycle, startedOnce, stoppedOnce, obsQueue, lastObserved>>
 
 KeyUp ==
     /\ lifecycle = "running"
     /\ keyState = "pressed"
     /\ keyState' = "released"
-    /\ UNCHANGED <<lifecycle, startedOnce, stoppedOnce, pendingStartObs, pendingRunObs, pendingStopObs, lastObserved>>
+    /\ UNCHANGED <<lifecycle, startedOnce, stoppedOnce, obsQueue, lastObserved>>
 
-DeliverStartObs ==
-    /\ pendingStartObs = TRUE
-    /\ pendingStartObs' = FALSE
-    /\ lastObserved' = "starting"
-    /\ UNCHANGED <<lifecycle, keyState, startedOnce, stoppedOnce, pendingRunObs, pendingStopObs>>
-
-DeliverRunObs ==
-    /\ pendingRunObs = TRUE
-    /\ pendingRunObs' = FALSE
-    /\ lastObserved' = "running"
-    /\ UNCHANGED <<lifecycle, keyState, startedOnce, stoppedOnce, pendingStartObs, pendingStopObs>>
-
-DeliverStopObs ==
-    /\ pendingStopObs = TRUE
-    /\ pendingStopObs' = FALSE
-    /\ lastObserved' = "stopped"
-    /\ UNCHANGED <<lifecycle, keyState, startedOnce, stoppedOnce, pendingStartObs, pendingRunObs>>
+DeliverNextObs ==
+    /\ obsQueue # <<>>
+    /\ lastObserved' = Head(obsQueue)
+    /\ obsQueue' = Tail(obsQueue)
+    /\ UNCHANGED <<lifecycle, keyState, startedOnce, stoppedOnce>>
 
 Done ==
     /\ stoppedOnce = TRUE
-    /\ ~pendingStartObs
-    /\ ~pendingRunObs
-    /\ ~pendingStopObs
+    /\ obsQueue = <<>>
     /\ UNCHANGED vars
 
 Next ==
@@ -101,9 +83,7 @@ Next ==
     \/ Stop
     \/ KeyDown
     \/ KeyUp
-    \/ DeliverStartObs
-    \/ DeliverRunObs
-    \/ DeliverStopObs
+    \/ DeliverNextObs
     \/ Done
 
 TypeOK ==
@@ -115,9 +95,8 @@ TypeOK ==
 KeyReleasedWhenStopped ==
     lifecycle = "stopped" => keyState = "released"
 
-(* Invariant 2: Once all unlocked observer callbacks drain, observer state matches lifecycle. *)
+(* Invariant 2: Once the FIFO observer queue drains, observer state matches lifecycle. *)
 ObserverMatchesLifecycleWhenQuiescent ==
-    (~pendingStartObs /\ ~pendingRunObs /\ ~pendingStopObs)
-        => lastObserved = lifecycle
+    (obsQueue = <<>>) => lastObserved = lifecycle
 
 =============================================================================

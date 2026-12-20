@@ -13,7 +13,7 @@ Checks whether `EventTapManager` resets pressed key state on `stop()` and whethe
    - *Status at sync commit:* **Holds**.
 2. **`ObserverMatchesLifecycleWhenQuiescent`** — Once all in-flight `onLifecycleStateChange` callbacks complete, the observer's last seen state equals the manager's actual `lifecycleState`.
    - *Harm if broken:* UI or `HotkeyService` can display a stale `.starting`/`.running` status even though the tap is actually `.stopped`.
-   - *Status at sync commit:* **Known finding (fails at sync commit `b9ffeda`)** — `start()`, `runWorker()`, and `stop()` invoke `observer?(...)` after `lock.unlock()`, so callbacks can interleave out of order.
+   - *Status at sync commit:* **Holds** (`enqueueLifecycleLocked(_:)` and `drainLifecycleQueue()` serialize notifications in FIFO transition order outside `lock`).
 
 ## Coverage record
 

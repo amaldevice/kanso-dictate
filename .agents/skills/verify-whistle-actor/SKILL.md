@@ -13,7 +13,7 @@ Checks whether Swift actor reentrancy allows `runtime.unloadModels()` to execute
    - *Status at sync commit:* **Holds** (`activeStreamID == id` guards `stopStreamSession`).
 2. **`NoUnloadDuringProcess`** — `runtime.unloadModels()` never runs concurrently with an in-flight `session.process(chunk:)`.
    - *Harm if broken:* Concurrent native C++ access while models are unloading risks a crash or use-after-free.
-   - *Status at sync commit:* **Known finding (fails at sync commit `b9ffeda`)** — `processStreamChunk` suspends at `try await session.process(chunk: chunk)`, allowing `unload()` to reenter the actor and call `await runtime.unloadModels()` without waiting for the in-flight call.
+   - *Status at sync commit:* **Holds** (`unload()` calls `waitForActiveProcesses()` before stopping the stream or unloading models).
 
 ## Coverage record
 
