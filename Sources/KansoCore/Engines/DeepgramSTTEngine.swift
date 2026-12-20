@@ -20,9 +20,11 @@ public struct DeepgramSTTConfig: Sendable, Equatable {
 }
 
 /// Remote STT engine backed by Deepgram pre-recorded REST (`POST /v1/listen`).
-/// Also conforms to `LiveStreamingEngine` (#53, preview-only): live
-/// sessions stream interim/final results to the HUD while recording, and
-/// the unchanged batch path still produces the pasted text on release.
+/// Also conforms to `LiveStreamingEngine` (#53/#54): live sessions
+/// stream interim/final results to the HUD while recording (and, with
+/// the generalized live-insertion preference on, insert finals into
+/// the target app); with that preference off the unchanged batch path
+/// produces the pasted text on release.
 public final class DeepgramSTTEngine: SpeechToTextEngine, @unchecked Sendable {
     public let identifier: String
     public let displayName: String
@@ -197,10 +199,11 @@ public final class DeepgramSTTEngine: SpeechToTextEngine, @unchecked Sendable {
     }
 }
 
-/// Live preview streaming (#53, preview-only): the same engine streams
-/// Deepgram interim/final results over a WebSocket for the HUD while
-/// recording; release still pastes the batch transcript above. Live
-/// insertion is deliberately not enabled here (that is #54).
+/// Live streaming (#53/#54): the same engine streams Deepgram
+/// interim/final results over a WebSocket while recording. Whether
+/// finals preview-only in the HUD or insert live into the target app
+/// is the coordinator's generalized live-insertion preference, not
+/// this engine's concern.
 extension DeepgramSTTEngine: LiveStreamingEngine {
     /// Deepgram's graceful end-of-audio signal (per Deepgram docs,
     /// `{"type":"CloseStream"}`): the server flushes remaining finals,

@@ -17,6 +17,8 @@ func runDeepgramLiveTests() async throws {
     print("✔ Deepgram live interim-to-final-to-new-interim verified")
     try await testDeepgramLiveMultipleFinalsPerChunk()
     print("✔ Deepgram live multiple finals per chunk verified")
+    try await testDeepgramLiveRecordedFinalsReconstructExactly()
+    print("✔ Deepgram live recorded finals reconstruct committed transcript exactly verified")
     try await testDeepgramLiveSpeechFinalDoesNotTruncate()
     print("✔ Deepgram live speech_final/UtteranceEnd non-truncation verified")
     try await testDeepgramLiveFinalAfterRelease()
@@ -455,6 +457,65 @@ private func testDeepgramLiveMultipleFinalsPerChunk() async throws {
     assert(next.committedDelta.isEmpty, "Finals must not repeat on the next chunk, got [\(next.committedDelta)]")
 
     await stopDeepgramSession(session, transport: transport)
+}
+
+/// #54: recorded Deepgram finals (with mid-word interims interleaved)
+/// drained through the bridge must fold — via the coordinator's join
+/// rule, exactly as the live loop and insertion finish fold them —
+/// into the committed transcript with no missing or duplicated text
+/// at segment boundaries. Expected values are independent literals.
+private func testDeepgramLiveRecordedFinalsReconstructExactly() async throws {
+    let (session, transport, _, _) = try await makeDeepgramSession()
+    try await session.waitUntilOpen()
+
+    // Interim cut mid-word: pending only, never committed.
+    transport.deliver(deepgramResultsMessage(transcript: "Turn off the li", isFinal: false))
+    _ = await dgPollPeek(session) { $0.pendingText == "Turn off the li" }
+    var step = try await session.process(chunk: [0.1])
+    assert(step.committedDelta.isEmpty, "Mid-word interim must commit nothing, got [\(step.committedDelta)]")
+    assert(step.pendingText == "Turn off the li", "Interim must snapshot pending, got [\(step.pendingText)]")
+
+    transport.deliver(deepgramResultsMessage(transcript: "Turn off the", isFinal: true))
+    transport.deliver(deepgramResultsMessage(transcript: "lights pleas", isFinal: false))
+    _ = await dgPollPeek(session) { $0.committedDelta == "Turn off the" }
+    step = try await session.process(chunk: [0.1])
+    assert(step.committedDelta == "Turn off the", "First final mismatch: [\(step.committedDelta)]")
+    assert(step.pendingText == "lights pleas", "Next-segment interim must stay pending, got [\(step.pendingText)]")
+
+    // Two finals in one gap: the bridge joins them into one delta.
+    transport.deliver(deepgramResultsMessage(transcript: "lights", isFinal: true))
+    transport.deliver(deepgramResultsMessage(transcript: " please.", isFinal: true))
+    _ = await dgPollPeek(session) { $0.committedDelta == "lights please." }
+    step = try await session.process(chunk: [0.1])
+    let delta1 = "Turn off the"
+    let delta2 = "lights please."
+    assert(step.committedDelta == delta2, "Gap finals must join as one delta, got [\(step.committedDelta)]")
+
+    // Release flush: a final arriving after CloseStream, before the
+    // server terminates the socket.
+    let stopTask = Task { try await session.stop() }
+    let sawClose = await dgPollUntil { transport.sentMessages.contains(expectedCloseStreamMessage) }
+    assert(sawClose, "Release must send Deepgram's CloseStream signal")
+    transport.deliver(deepgramResultsMessage(transcript: "Thank you.", isFinal: true))
+    _ = await dgPollPeek(session) { $0.committedDelta == "Thank you." }
+    transport.simulateServerClose()
+    let flushed = try await stopTask.value
+    assert(flushed.committedDelta == "Thank you.", "Flush mismatch: [\(flushed.committedDelta)]")
+
+    // The exact fold the coordinator applies to live deltas in both
+    // the loop and finishLiveInsertion.
+    var committed = ""
+    for delta in [delta1, delta2, flushed.committedDelta] {
+        committed = DictationCoordinator.joinedTranscript(committed, delta)
+    }
+    assert(
+        committed == "Turn off the lights please. Thank you.",
+        "Recorded finals must reconstruct exactly with no missing/duplicated boundary text, got [\(committed)]"
+    )
+    assert(
+        !committed.contains("Turn off the li ") && !committed.contains("pleas Thank"),
+        "No interim fragment may leak into committed text, got [\(committed)]"
+    )
 }
 
 private func testDeepgramLiveSpeechFinalDoesNotTruncate() async throws {
