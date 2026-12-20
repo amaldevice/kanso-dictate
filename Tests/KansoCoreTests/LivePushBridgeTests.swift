@@ -15,6 +15,8 @@ func runLivePushBridgeTests() async throws {
     print("✔ Push bridge stop flush exactly-once verified")
     try await testPushBridgePreOpenBuffering()
     print("✔ Push bridge pre-open buffering verified")
+    try await testPushBridgeRealTimePacing()
+    print("✔ Push bridge real-time pacing (fake clock) verified")
     try await testPushBridgeCloseBeforeOpen()
     print("✔ Push bridge close-before-open verified")
     try await testPushBridgeSendFailure()
@@ -425,6 +427,45 @@ private func testPushBridgePreOpenBuffering() async throws {
         + PCM16Converter.pcm16Frames(from: chunk2, frameSizeSamples: 2)
     let expectedMessages = expectedFrames.map(WebSocketMessage.data)
     assert(transport.sentMessages == expectedMessages, "Buffered frames must be sent in order after open, got \(transport.sentMessages)")
+}
+
+private func testPushBridgeRealTimePacing() async throws {
+    // Fake clock/sleeper: the sleeper advances the fake clock by
+    // exactly the requested delay, so pacing is deterministic and
+    // instant. Three 1 s frames at socket-open must not burst: the
+    // first fits the ~1 s allowance, the other two each wait 1 s.
+    let fakeNow = LockedBox<Double>(100)
+    let delays = LockedBox<[TimeInterval]>([])
+    let config = PushEventLiveSessionConfig(
+        frameSizeSamples: 16_000,
+        parseEvent: fixtureParser,
+        audioMessages: { [.data($0)] },
+        paceAudioToRealTime: true,
+        clock: { fakeNow.value },
+        sleeper: { seconds in
+            delays.withLock { $0.append(seconds) }
+            fakeNow.withLock { $0 += seconds }
+        }
+    )
+    let transport = FakeWebSocketTransport(opened: true)
+    let session = PushEventLiveSession(transport: transport, config: config)
+    try await session.waitUntilOpen()
+
+    // 3 s of audio all at once (a pre-open burst, in miniature).
+    _ = try await session.process(chunk: [Float](repeating: 0.1, count: 48_000))
+
+    assert(transport.sentMessages.count == 3, "All three frames must eventually be sent, got \(transport.sentMessages.count)")
+    for message in transport.sentMessages {
+        guard case .data(let data) = message else {
+            assertionFailure("Paced frames must be raw PCM16 data, got \(message)")
+            continue
+        }
+        assert(data.count == 32_000, "Each 1 s frame must be 32000 PCM16 bytes, got \(data.count)")
+    }
+    let recorded = delays.value
+    assert(recorded.count == 2, "Frames 2 and 3 must each wait for real time, delays=\(recorded)")
+    assert(recorded.allSatisfy { abs($0 - 1.0) < 0.001 }, "Each pacing wait must be ~1 s, delays=\(recorded)")
+    assert(abs(fakeNow.value - 102.0) < 0.001, "Fake clock must advance by the total wait, got \(fakeNow.value)")
 }
 
 private func testPushBridgeCloseBeforeOpen() async throws {

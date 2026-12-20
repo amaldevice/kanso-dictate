@@ -322,11 +322,7 @@ extension ElevenLabsSTTEngine: LiveStreamingEngine {
     }
 
     private static func messageType(of message: WebSocketMessage) -> String? {
-        let data: Data
-        switch message {
-        case .string(let text): data = Data(text.utf8)
-        case .data(let bytes): data = bytes
-        }
+        let data = message.data
         struct Head: Decodable { let message_type: String? }
         return (try? JSONDecoder().decode(Head.self, from: data))?.message_type
     }
@@ -345,13 +341,7 @@ extension ElevenLabsSTTEngine: LiveStreamingEngine {
     /// and unknown types are ignored (never double-committed); provider
     /// error types throw a stream error, malformed JSON a decoding error.
     public static func parseLiveEvent(_ message: WebSocketMessage) throws -> PushTranscriptEvent {
-        let data: Data
-        switch message {
-        case .string(let text):
-            data = Data(text.utf8)
-        case .data(let bytes):
-            data = bytes
-        }
+        let data = message.data
         struct LiveMessage: Decodable {
             let message_type: String?
             let text: String?

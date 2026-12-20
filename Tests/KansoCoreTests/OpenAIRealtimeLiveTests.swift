@@ -107,6 +107,13 @@ private func makeOpenAISession(
     let (engine, factory) = makeOpenAIFixtureEngine(transport: transport, baseURL: baseURL, model: model)
     let raw = try await engine.makeLiveStreamSession(language: nil)
     let bridge = raw as! PushEventLiveSession
+    if opened {
+        // The real server answers `session.update` with
+        // `session.updated`; setup-gated audio waits for it (the
+        // bridge latches it even if parsed before the on-open
+        // send finishes).
+        transport.deliver(oaiSessionUpdatedMessage)
+    }
     return (bridge, transport, factory, engine)
 }
 
@@ -605,6 +612,11 @@ private func testOpenAIRealtimePreOpenBuffering() async throws {
     assert(transport.sentMessages.isEmpty, "No session update or audio may be sent before the socket opens, got \(transport.sentMessages)")
 
     transport.open()
+    // Setup-gated: opening alone is not enough — the buffered
+    // audio still waits for `session.updated`.
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    assert(!finished.value, "Process must not return before session.updated arrives")
+    transport.deliver(oaiSessionUpdatedMessage)
     let result = await processTask.value
     guard case .success = result else {
         assertionFailure("Pre-open chunk must succeed after open, got \(result)")
@@ -699,35 +711,38 @@ private func testOpenAIRealtimeErrorFailedCloseSequences() async throws {
 private func testOpenAIRealtimeEventParser() {
     let accumulator = OpenAIRealtimeDeltaAccumulator()
 
-    let first = try! OpenAIRealtimeSTTEngine.parseLiveEvent(oaiDeltaMessage(delta: "Hel"), accumulator: accumulator)
+    let first = try! OpenAIRealtimeTranscription.parseLiveEvent(oaiDeltaMessage(delta: "Hel"), accumulator: accumulator)
     assert(first == .interim("Hel"), "First delta must be pending fragment, got \(first)")
-    let second = try! OpenAIRealtimeSTTEngine.parseLiveEvent(oaiDeltaMessage(delta: "lo"), accumulator: accumulator)
+    let second = try! OpenAIRealtimeTranscription.parseLiveEvent(oaiDeltaMessage(delta: "lo"), accumulator: accumulator)
     assert(second == .interim("Hello"), "Deltas must accumulate per item, got \(second)")
 
-    let completed = try! OpenAIRealtimeSTTEngine.parseLiveEvent(oaiCompletedMessage(transcript: "Hello there."), accumulator: accumulator)
+    let completed = try! OpenAIRealtimeTranscription.parseLiveEvent(oaiCompletedMessage(transcript: "Hello there."), accumulator: accumulator)
     assert(completed == .final("Hello there."), "Completed transcript must be authoritative final, got \(completed)")
 
     // After completion the next item accumulates from empty.
-    let nextItem = try! OpenAIRealtimeSTTEngine.parseLiveEvent(oaiDeltaMessage(itemID: "item_2", delta: "Next"), accumulator: accumulator)
+    let nextItem = try! OpenAIRealtimeTranscription.parseLiveEvent(oaiDeltaMessage(itemID: "item_2", delta: "Next"), accumulator: accumulator)
     assert(nextItem == .interim("Next"), "New item must accumulate from empty, got \(nextItem)")
 
-    for ignored in [oaiSessionCreatedMessage, oaiSessionUpdatedMessage, oaiBufferCommittedMessage] {
-        let event = try! OpenAIRealtimeSTTEngine.parseLiveEvent(ignored, accumulator: accumulator)
+    for ignored in [oaiSessionCreatedMessage, oaiBufferCommittedMessage] {
+        let event = try! OpenAIRealtimeTranscription.parseLiveEvent(ignored, accumulator: accumulator)
         assert(event == .ignored, "Non-transcript events must be ignored, got \(event) for \(ignored)")
     }
 
+    let updated = try! OpenAIRealtimeTranscription.parseLiveEvent(oaiSessionUpdatedMessage, accumulator: accumulator)
+    assert(updated == .setupComplete, "session.updated must emit the setup-complete signal, got \(updated)")
+
     var thrown: Error?
-    do { _ = try OpenAIRealtimeSTTEngine.parseLiveEvent(oaiErrorMessage, accumulator: accumulator) }
+    do { _ = try OpenAIRealtimeTranscription.parseLiveEvent(oaiErrorMessage, accumulator: accumulator) }
     catch { thrown = error }
     oaiAssertNetworkError(thrown, "error events must throw a stream error carrying the server message")
 
     thrown = nil
-    do { _ = try OpenAIRealtimeSTTEngine.parseLiveEvent(oaiFailedMessage, accumulator: accumulator) }
+    do { _ = try OpenAIRealtimeTranscription.parseLiveEvent(oaiFailedMessage, accumulator: accumulator) }
     catch { thrown = error }
     oaiAssertNetworkError(thrown, "transcription.failed events must throw a stream error")
 
     thrown = nil
-    do { _ = try OpenAIRealtimeSTTEngine.parseLiveEvent(.string("not json at all"), accumulator: accumulator) }
+    do { _ = try OpenAIRealtimeTranscription.parseLiveEvent(.string("not json at all"), accumulator: accumulator) }
     catch { thrown = error }
     if let sttError = thrown as? STTError, case .decodingError = sttError {
         // expected
@@ -905,6 +920,9 @@ private func testOpenAIRealtimeCoordinatorPreview() async {
 
     coordinator.startDictation()
     assert(coordinator.state == .recording)
+    // The server acknowledges the session config; setup-gated
+    // audio waits for `session.updated` before it can flow.
+    transport.deliver(oaiSessionUpdatedMessage)
 
     recorder.pushChunk([0.1])
     transport.deliver(oaiDeltaMessage(delta: "turn off "))
@@ -963,6 +981,9 @@ private func testOpenAIRealtimeCoordinatorInsertion() async {
 
     coordinator.startDictation()
     assert(coordinator.state == .recording)
+    // The server acknowledges the session config; setup-gated
+    // audio waits for `session.updated` before it can flow.
+    transport.deliver(oaiSessionUpdatedMessage)
 
     recorder.pushChunk([0.1])
     transport.deliver(oaiDeltaMessage(delta: "turn off "))

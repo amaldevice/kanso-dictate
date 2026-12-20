@@ -69,10 +69,13 @@ public final class GeminiSTTEngine: SpeechToTextEngine, @unchecked Sendable {
         return key
     }
 
-    public func endpointURL(for model: String) -> URL {
+    public func endpointURL(for model: String) throws -> URL {
         let clean = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let effective = clean.isEmpty ? GeminiSTTConfig.defaultModel : clean
-        return URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(effective):generateContent")!
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(effective):generateContent") else {
+            throw STTError.invalidEndpoint("Could not construct Gemini API URL for model '\(effective)'")
+        }
+        return url
     }
 
     /// Maps a short language tag ("id", "en") to BCP-47 for Gemini.
@@ -98,7 +101,7 @@ public final class GeminiSTTEngine: SpeechToTextEngine, @unchecked Sendable {
             throw STTError.httpError(statusCode: 401, message: "Missing Gemini API key. Paste one from Google AI Studio in Settings.")
         }
 
-        var components = URLComponents(url: endpointURL(for: config.model), resolvingAgainstBaseURL: false)!
+        var components = URLComponents(url: try endpointURL(for: config.model), resolvingAgainstBaseURL: false)!
         components.queryItems = [URLQueryItem(name: "key", value: key)]
         guard let fullURL = components.url else {
             throw STTError.invalidEndpoint("Could not construct Gemini API URL")
@@ -289,14 +292,17 @@ extension GeminiSTTEngine: LiveStreamingEngine {
     public func makeLiveStreamSession(language: String?) async throws -> any LiveStreamSession {
         let request = try buildLiveRequest(language: language)
         let transport = try transportFactory.makeTransport(request: request)
-        let setupMessage = buildSessionSetupMessage(language: language)
+        let setupMessage = try buildSessionSetupMessage(language: language)
         let config = PushEventLiveSessionConfig(
             frameSizeSamples: Self.liveFrameSizeSamples,
             parseEvent: Self.parseLiveEvent,
             audioMessages: { [Self.audioMessage(forPCMFrame: $0)] },
             onOpenMessages: { [setupMessage, .string(Self.activityStartMessage)] },
             closeMessages: { [.string(Self.activityEndMessage), .string(Self.audioStreamEndMessage)] },
-            isTerminalEvent: Self.isTerminalLiveEvent
+            isTerminalEvent: Self.isTerminalLiveEvent,
+            // Audio waits for `setupComplete`: the server must have
+            // applied the setup (model/VAD) before any audio.
+            requiresSetupComplete: true
         )
         return PushEventLiveSession(transport: transport, config: config)
     }
@@ -322,8 +328,8 @@ extension GeminiSTTEngine: LiveStreamingEngine {
     }
 
     /// The `setup` message sent on open for this engine's live model.
-    public func buildSessionSetupMessage(language: String?) -> WebSocketMessage {
-        Self.sessionSetupMessage(liveModel: config.liveModel, language: language)
+    public func buildSessionSetupMessage(language: String?) throws -> WebSocketMessage {
+        try Self.sessionSetupMessage(liveModel: config.liveModel, language: language)
     }
 
     /// Builds the Gemini Live session setup: TEXT response modality with
@@ -334,7 +340,7 @@ extension GeminiSTTEngine: LiveStreamingEngine {
     /// the cumulative session text — appending those would duplicate
     /// earlier segments. A configured language maps through the same
     /// BCP-47 helper as batch; omitting it leaves auto-detection on.
-    public static func sessionSetupMessage(liveModel: String, language: String?) -> WebSocketMessage {
+    public static func sessionSetupMessage(liveModel: String, language: String?) throws -> WebSocketMessage {
         let trimmed = liveModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let effective = trimmed.isEmpty ? GeminiSTTConfig.defaultLiveModel : trimmed
         let model = effective.hasPrefix("models/") ? effective : "models/\(effective)"
@@ -352,25 +358,25 @@ extension GeminiSTTEngine: LiveStreamingEngine {
                 "automaticActivityDetection": ["disabled": true]
             ],
         ]
-        return jsonMessage(["setup": setup])
+        return try jsonMessage(["setup": setup])
     }
 
     /// Encodes one PCM16 frame as a `realtimeInput.audio` JSON message.
+    /// Base64 needs no JSON escaping and the MIME type is a fixed
+    /// constant, so plain interpolation is safe here (unlike the
+    /// setup message, whose model/language text goes through
+    /// `JSONSerialization` in `jsonMessage`).
     public static func audioMessage(forPCMFrame frameData: Data) -> WebSocketMessage {
-        jsonMessage([
-            "realtimeInput": [
-                "audio": [
-                    "data": frameData.base64EncodedString(),
-                    "mimeType": audioMimeType,
-                ]
-            ]
-        ])
+        .string("{\"realtimeInput\":{\"audio\":{\"data\":\"\(frameData.base64EncodedString())\",\"mimeType\":\"\(audioMimeType)\"}}}")
     }
 
-    private static func jsonMessage(_ object: [String: Any]) -> WebSocketMessage {
-        // Only strings/bools/arrays/dicts of them are passed, so
-        // serialization cannot fail.
-        .string(String(decoding: try! JSONSerialization.data(withJSONObject: object), as: UTF8.self))
+    private static func jsonMessage(_ object: [String: Any]) throws -> WebSocketMessage {
+        do {
+            let data = try JSONSerialization.data(withJSONObject: object)
+            return .string(String(decoding: data, as: UTF8.self))
+        } catch {
+            throw STTError.decodingError("Could not encode Gemini Live message: \(error.localizedDescription)")
+        }
     }
 
     /// Parses one pushed Gemini Live message into the bridge's event
@@ -378,17 +384,12 @@ extension GeminiSTTEngine: LiveStreamingEngine {
     /// `inputTranscription` appends to committed (final) and wins when a
     /// message carries both. `modelTurn`/`outputTranscription` text is
     /// the model's reply channel and must never leak into dictation;
-    /// `setupComplete`, turn/generation-complete flags alone, and other
+    /// `setupComplete` emits the bridge's setup-complete signal (no
+    /// text effect), turn/generation-complete flags alone, and other
     /// unrelated message types are ignored. Top-level `error` messages
     /// throw stream errors; malformed JSON throws a decoding error.
     public static func parseLiveEvent(_ message: WebSocketMessage) throws -> PushTranscriptEvent {
-        let data: Data
-        switch message {
-        case .string(let text):
-            data = Data(text.utf8)
-        case .data(let bytes):
-            data = bytes
-        }
+        let data = message.data
         struct Transcription: Decodable {
             let text: String?
             let languageCode: String?
@@ -418,7 +419,9 @@ extension GeminiSTTEngine: LiveStreamingEngine {
                 }
             }
         }
+        struct SetupComplete: Decodable {}
         struct LiveMessage: Decodable {
+            let setupComplete: SetupComplete?
             let serverContent: ServerContent?
             let error: ErrorValue?
         }
@@ -431,6 +434,9 @@ extension GeminiSTTEngine: LiveStreamingEngine {
         if let error = decoded.error {
             let detail = error.message ?? "unknown stream error"
             throw STTError.networkError("Gemini Live stream error: \(detail)")
+        }
+        if decoded.setupComplete != nil {
+            return .setupComplete
         }
         let content = decoded.serverContent
         if let final = content?.inputTranscription {
@@ -451,13 +457,7 @@ extension GeminiSTTEngine: LiveStreamingEngine {
     /// A finalized transcript alone is not terminal — more finals may
     /// follow within the same drain window.
     public static func isTerminalLiveEvent(_ message: WebSocketMessage) -> Bool {
-        let data: Data
-        switch message {
-        case .string(let text):
-            data = Data(text.utf8)
-        case .data(let bytes):
-            data = bytes
-        }
+        let data = message.data
         struct Probe: Decodable {
             struct Content: Decodable {
                 let turnComplete: Bool?

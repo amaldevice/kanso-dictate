@@ -304,13 +304,7 @@ extension RevAISTTEngine: LiveStreamingEngine {
     /// `connected` and unknown message types are ignored;
     /// error messages and malformed JSON throw stream errors.
     public static func parseLiveEvent(_ message: WebSocketMessage) throws -> PushTranscriptEvent {
-        let data: Data
-        switch message {
-        case .string(let text):
-            data = Data(text.utf8)
-        case .data(let bytes):
-            data = bytes
-        }
+        let data = message.data
         struct Element: Decodable {
             let value: String?
         }

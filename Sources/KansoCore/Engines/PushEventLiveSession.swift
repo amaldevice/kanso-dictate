@@ -7,6 +7,10 @@ public enum PushTranscriptEvent: Sendable, Equatable {
     case interim(text: String, language: String?)
     /// Provider-final result: appended to committed text, never revised.
     case final(text: String, language: String?)
+    /// The provider acknowledged session setup (e.g. Gemini
+    /// `setupComplete`, OpenAI `session.updated`): no text effect, but
+    /// when the config requires it, buffered audio may now be sent.
+    case setupComplete
     /// Non-transcript message (ack, greeting, ...): no text effect.
     case ignored
 
@@ -44,6 +48,20 @@ public struct PushEventLiveSessionConfig: Sendable {
     /// coming (e.g. Speechmatics' EndOfTranscript). Optional: a socket
     /// close after the close hook also completes the drain.
     public var isTerminalEvent: @Sendable (WebSocketMessage) -> Bool
+    /// When true, buffered audio is held until the parser emits
+    /// `.setupComplete` (providers with a setup acknowledgement such
+    /// as Gemini/OpenAI); false keeps the wire-order fallback (audio
+    /// flushes once the on-open messages are sent).
+    public var requiresSetupComplete: Bool
+    /// When true, sends are paced so cumulative audio sent never runs
+    /// more than ~1 s ahead of wall-clock since the socket opened
+    /// (AssemblyAI's real-time streaming contract, #55).
+    public var paceAudioToRealTime: Bool
+    /// Clock seam for pacing (injectable so pacing tests stay fast
+    /// and deterministic); defaults to `CFAbsoluteTimeGetCurrent`.
+    public var clock: @Sendable () -> TimeInterval
+    /// Sleep seam for pacing delays; defaults to `Task.sleep`.
+    public var sleeper: @Sendable (TimeInterval) async -> Void
 
     public init(
         frameSizeSamples: Int = 16_000,
@@ -52,7 +70,14 @@ public struct PushEventLiveSessionConfig: Sendable {
         audioMessages: @escaping @Sendable (Data) -> [WebSocketMessage] = { [.data($0)] },
         onOpenMessages: @escaping @Sendable () -> [WebSocketMessage] = { [] },
         closeMessages: @escaping @Sendable () -> [WebSocketMessage] = { [] },
-        isTerminalEvent: @escaping @Sendable (WebSocketMessage) -> Bool = { _ in false }
+        isTerminalEvent: @escaping @Sendable (WebSocketMessage) -> Bool = { _ in false },
+        requiresSetupComplete: Bool = false,
+        paceAudioToRealTime: Bool = false,
+        clock: @escaping @Sendable () -> TimeInterval = { CFAbsoluteTimeGetCurrent() },
+        sleeper: @escaping @Sendable (TimeInterval) async -> Void = { seconds in
+            let nanoseconds = UInt64(max(0, seconds) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanoseconds)
+        }
     ) {
         self.frameSizeSamples = frameSizeSamples
         self.stopTimeout = stopTimeout
@@ -61,6 +86,10 @@ public struct PushEventLiveSessionConfig: Sendable {
         self.onOpenMessages = onOpenMessages
         self.closeMessages = closeMessages
         self.isTerminalEvent = isTerminalEvent
+        self.requiresSetupComplete = requiresSetupComplete
+        self.paceAudioToRealTime = paceAudioToRealTime
+        self.clock = clock
+        self.sleeper = sleeper
     }
 }
 
@@ -69,9 +98,19 @@ public struct PushEventLiveSessionConfig: Sendable {
 /// transition atomic and free of actor-reentrancy hazards.
 private actor PushEventBridgeState {
     let sessionID: UUID
+    private let requiresSetupComplete: Bool
+    private let paceAudioToRealTime: Bool
+    private let clock: @Sendable () -> TimeInterval
 
     private(set) var socketOpen = false
-    private var audioReady = false
+    private var onOpenSent = false
+    private var setupCompleteSeen = false
+    /// Audio may flow once the socket is open and the on-open
+    /// messages are sent — plus, for setup-gated providers, once the
+    /// setup acknowledgement has been parsed.
+    private var audioReady: Bool {
+        socketOpen && onOpenSent && (!requiresSetupComplete || setupCompleteSeen)
+    }
     private(set) var failure: STTError?
     private var stopping = false
     private var stopped = false
@@ -89,9 +128,21 @@ private actor PushEventBridgeState {
     private var nextSeq = 0
     private var sentThrough = -1
     private var flushClaimed = false
+    /// Pacing bookkeeping: wall-clock (per the injected clock) when
+    /// the socket opened, and cumulative PCM16 audio seconds sent.
+    private var socketOpenedAt: TimeInterval?
+    private var audioSecondsSent: TimeInterval = 0
 
-    init(sessionID: UUID) {
+    init(
+        sessionID: UUID,
+        requiresSetupComplete: Bool = false,
+        paceAudioToRealTime: Bool = false,
+        clock: @escaping @Sendable () -> TimeInterval = { CFAbsoluteTimeGetCurrent() }
+    ) {
         self.sessionID = sessionID
+        self.requiresSetupComplete = requiresSetupComplete
+        self.paceAudioToRealTime = paceAudioToRealTime
+        self.clock = clock
     }
 
     private var stoppedError: STTError {
@@ -141,8 +192,26 @@ private actor PushEventBridgeState {
         return pendingFrames.removeFirst()
     }
 
-    func markSent(_ seq: Int) {
+    func markSent(_ seq: Int, frameDurationSeconds: TimeInterval = 0) {
         sentThrough = max(sentThrough, seq)
+        audioSecondsSent += frameDurationSeconds
+    }
+
+    /// Seconds the next frame must wait so cumulative audio sent
+    /// stays within ~1 s of wall-clock since the socket opened.
+    /// Zero when pacing is off or the frame fits the allowance.
+    func paceDelay(frameDurationSeconds: TimeInterval) -> TimeInterval {
+        guard paceAudioToRealTime, let socketOpenedAt else { return 0 }
+        let elapsed = clock() - socketOpenedAt
+        let targetSent = audioSecondsSent + frameDurationSeconds - 1.0
+        return max(0, targetSent - elapsed)
+    }
+
+    /// True once sending must stop (stopping/stopped/failed) — the
+    /// flush loop rechecks this after a pacing sleep so an audio
+    /// frame can never land after the close hook.
+    var sendAborted: Bool {
+        stopping || stopped || failure != nil
     }
 
     func endFlush() {
@@ -152,11 +221,14 @@ private actor PushEventBridgeState {
     // MARK: Connection lifecycle
 
     func markOpen() {
+        if !socketOpen {
+            socketOpenedAt = clock()
+        }
         socketOpen = true
     }
 
-    func markAudioReady() {
-        audioReady = true
+    func markOnOpenSent() {
+        onOpenSent = true
     }
 
     // MARK: Inbound events
@@ -169,6 +241,11 @@ private actor PushEventBridgeState {
         switch event {
         case .ignored:
             break
+        case .setupComplete:
+            // Latched even if the on-open sends have not finished
+            // yet; `audioReady` also requires those, so ordering
+            // races cannot release audio early.
+            setupCompleteSeen = true
         case .interim(let text, let language):
             latestPending = text
             if let language { latestLanguage = language }
@@ -304,7 +381,12 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
         self.config = config
         let sessionID = UUID()
         self.sessionID = sessionID
-        self.state = PushEventBridgeState(sessionID: sessionID)
+        self.state = PushEventBridgeState(
+            sessionID: sessionID,
+            requiresSetupComplete: config.requiresSetupComplete,
+            paceAudioToRealTime: config.paceAudioToRealTime,
+            clock: config.clock
+        )
         self.connectTask = Task { [weak self] in
             guard let self else { return }
             await self.runConnect()
@@ -462,7 +544,11 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
                 await state.latchFailureUnlessStopping(Self.mapTransportError(error))
                 return
             }
-            await state.markAudioReady()
+            await state.markOnOpenSent()
+            // For setup-gated providers this flush is a no-op until
+            // the receive loop parses `.setupComplete` (which then
+            // triggers its own flush); others flush buffered audio
+            // now, preserving the wire-order fallback.
             await flushLoop()
         } catch {
             if Task.isCancelled {
@@ -476,12 +562,39 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
     private func flushLoop() async {
         while await state.claimFlush() {
             var sendFailed = false
+            var aborted = false
             while let frame = await state.nextFrame() {
+                // PCM16 at 16 kHz: 2 bytes per sample.
+                let frameDuration = TimeInterval(frame.data.count / 2) / 16_000
+                if config.paceAudioToRealTime {
+                    var delay = await state.paceDelay(frameDurationSeconds: frameDuration)
+                    while delay > 0 {
+                        if Task.isCancelled {
+                            aborted = true
+                            break
+                        }
+                        if await state.sendAborted {
+                            aborted = true
+                            break
+                        }
+                        await config.sleeper(delay)
+                        if Task.isCancelled {
+                            aborted = true
+                            break
+                        }
+                        if await state.sendAborted {
+                            aborted = true
+                            break
+                        }
+                        delay = await state.paceDelay(frameDurationSeconds: frameDuration)
+                    }
+                    if aborted { break }
+                }
                 do {
                     for message in config.audioMessages(frame.data) {
                         try await transport.send(message)
                     }
-                    await state.markSent(frame.seq)
+                    await state.markSent(frame.seq, frameDurationSeconds: frameDuration)
                 } catch {
                     await state.latchFailureUnlessStopping(Self.mapTransportError(error))
                     sendFailed = true
@@ -489,7 +602,7 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
                 }
             }
             await state.endFlush()
-            if sendFailed { return }
+            if sendFailed || aborted { return }
         }
     }
 
@@ -506,6 +619,13 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
             do {
                 let event = try config.parseEvent(message)
                 await state.apply(event)
+                if event == .setupComplete {
+                    // Setup-gated providers: release buffered audio
+                    // now that the acknowledgement has been parsed
+                    // (a `process` already waiting in
+                    // `waitUntilSent` does not flush itself).
+                    await flushLoop()
+                }
             } catch {
                 await state.latchFailure(Self.mapParseError(error))
                 break

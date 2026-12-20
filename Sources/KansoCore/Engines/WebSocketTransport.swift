@@ -4,6 +4,15 @@ import Foundation
 public enum WebSocketMessage: Sendable, Equatable {
     case string(String)
     case data(Data)
+
+    /// The message's bytes as JSON parsers consume them: the raw
+    /// frame for `.data`, the UTF-8 encoding for `.string`.
+    public var data: Data {
+        switch self {
+        case .string(let text): return Data(text.utf8)
+        case .data(let bytes): return bytes
+        }
+    }
 }
 
 /// Injectable WebSocket transport seam (#52).

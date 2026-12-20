@@ -94,8 +94,11 @@ public final class CloudflareSTTEngine: SpeechToTextEngine, @unchecked Sendable 
     }
 
     /// Account-scoped Workers AI run endpoint for Whisper.
-    public static func runURL(accountID: String) -> URL {
-        URL(string: "https://api.cloudflare.com/client/v4/accounts/\(accountID)/ai/run/\(CloudflareSTTConfig.modelID)")!
+    public static func runURL(accountID: String) throws -> URL {
+        guard let url = URL(string: "https://api.cloudflare.com/client/v4/accounts/\(accountID)/ai/run/\(CloudflareSTTConfig.modelID)") else {
+            throw STTError.invalidEndpoint("Could not construct Cloudflare Workers AI URL for account ID '\(accountID)'")
+        }
+        return url
     }
 
     /// Builds the Workers AI run request carrying base64 WAV audio as JSON.
@@ -109,7 +112,7 @@ public final class CloudflareSTTEngine: SpeechToTextEngine, @unchecked Sendable 
         guard let token = trimmedToken else {
             throw STTError.httpError(statusCode: 401, message: "Missing Cloudflare API token. Paste one from the Cloudflare dashboard in Settings.")
         }
-        var request = URLRequest(url: Self.runURL(accountID: accountID))
+        var request = URLRequest(url: try Self.runURL(accountID: accountID))
         request.httpMethod = "POST"
         request.timeoutInterval = config.timeoutInterval
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -252,8 +255,11 @@ extension CloudflareSTTEngine: LiveStreamingEngine {
     }
 
     /// Realtime Workers AI WebSocket route for a Deepgram model.
-    public static func liveRunURL(accountID: String, model: String) -> URL {
-        URL(string: "wss://api.cloudflare.com/client/v4/accounts/\(accountID)/ai/run/@cf/deepgram/\(model)")!
+    public static func liveRunURL(accountID: String, model: String) throws -> URL {
+        guard let url = URL(string: "wss://api.cloudflare.com/client/v4/accounts/\(accountID)/ai/run/@cf/deepgram/\(model)") else {
+            throw STTError.invalidEndpoint("Could not construct Cloudflare live URL for account ID '\(accountID)' / model '\(model)'")
+        }
+        return url
     }
 
     public func makeLiveStreamSession(language: String?) async throws -> any LiveStreamSession {
@@ -281,7 +287,7 @@ extension CloudflareSTTEngine: LiveStreamingEngine {
             )
         }
         return DeepgramSTTEngine.buildLiveRequest(
-            baseURL: Self.liveRunURL(accountID: accountID, model: model),
+            baseURL: try Self.liveRunURL(accountID: accountID, model: model),
             model: nil,
             language: language,
             authorizationHeader: "Bearer \(token)",

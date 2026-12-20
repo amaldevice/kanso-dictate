@@ -96,6 +96,12 @@ private func makeGeminiSession(
     )
     let raw = try await engine.makeLiveStreamSession(language: language)
     let bridge = raw as! PushEventLiveSession
+    if opened {
+        // The real server answers the setup with `setupComplete`;
+        // setup-gated audio waits for it (the bridge latches it
+        // even if it is parsed before the on-open sends finish).
+        transport.deliver(geminiSetupCompleteMessage)
+    }
     return (bridge, transport, factory, engine)
 }
 
@@ -452,6 +458,11 @@ private func testGeminiLivePreOpenBuffering() async throws {
     assert(transport.sentMessages.isEmpty, "No setup or audio may be sent before the socket opens, got \(transport.sentMessages)")
 
     transport.open()
+    // Setup-gated: opening alone is not enough — the buffered audio
+    // still waits for the server's `setupComplete` acknowledgement.
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    assert(!finished.value, "Process must not return before setupComplete arrives")
+    transport.deliver(geminiSetupCompleteMessage)
     let result = await processTask.value
     guard case .success = result else {
         assertionFailure("Pre-open chunk must succeed after open, got \(result)")
@@ -509,7 +520,7 @@ private func testGeminiLiveSetupMessageCustomModelAndLanguage() {
         liveModel: "my-custom-live"
     )
 
-    let message = engine.buildSessionSetupMessage(language: "id")
+    let message = try! engine.buildSessionSetupMessage(language: "id")
     let setup = geminiJSONDict(message)
     let setupBody = geminiNested(setup, ["setup"]) as? [String: Any]
     assert(
@@ -527,7 +538,7 @@ private func testGeminiLiveSetupMessageCustomModelAndLanguage() {
 
     // An already-prefixed live model is not double-prefixed.
     let (prefixedEngine, _) = makeGeminiFixtureEngine(transport: transport, liveModel: "models/already-prefixed")
-    let prefixedSetup = geminiJSONDict(prefixedEngine.buildSessionSetupMessage(language: nil))
+    let prefixedSetup = geminiJSONDict(try! prefixedEngine.buildSessionSetupMessage(language: nil))
     let prefixedBody = geminiNested(prefixedSetup, ["setup"]) as? [String: Any]
     assert(
         (prefixedBody?["model"] as? String) == "models/already-prefixed",
@@ -767,7 +778,7 @@ private func testGeminiLiveEventParser() {
     assert(emptyFinal == .final(""), "Unset final text must be an empty final, got \(emptyFinal)")
 
     let setupComplete = try! GeminiSTTEngine.parseLiveEvent(geminiSetupCompleteMessage)
-    assert(setupComplete == .ignored, "setupComplete must be ignored (also arrives before audio), got \(setupComplete)")
+    assert(setupComplete == .setupComplete, "setupComplete must emit the setup-complete signal (no text), got \(setupComplete)")
 
     let modelTurn = try! GeminiSTTEngine.parseLiveEvent(.string(
         "{\"serverContent\":{\"modelTurn\":{\"parts\":[{\"text\":\"model reply\"}]},\"generationComplete\":true}}"

@@ -304,13 +304,7 @@ extension SpeechmaticsSTTEngine: LiveStreamingEngine {
     /// mentioning EndOfTranscript can never end a drain early.
     public static func isTerminalLiveEvent(_ message: WebSocketMessage) -> Bool {
         struct Discriminator: Decodable { let message: String? }
-        let data: Data
-        switch message {
-        case .string(let text):
-            data = Data(text.utf8)
-        case .data(let bytes):
-            data = bytes
-        }
+        let data = message.data
         return (try? JSONDecoder().decode(Discriminator.self, from: data))?.message == "EndOfTranscript"
     }
 
@@ -324,13 +318,7 @@ extension SpeechmaticsSTTEngine: LiveStreamingEngine {
     /// error through the standard live-error path; malformed JSON
     /// throws a decoding error.
     public static func parseLiveEvent(_ message: WebSocketMessage) throws -> PushTranscriptEvent {
-        let data: Data
-        switch message {
-        case .string(let text):
-            data = Data(text.utf8)
-        case .data(let bytes):
-            data = bytes
-        }
+        let data = message.data
         struct Metadata: Decodable {
             let transcript: String?
         }

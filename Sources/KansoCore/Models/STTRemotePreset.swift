@@ -31,16 +31,6 @@ public enum STTRemotePreset: String, CaseIterable, Sendable {
         }
     }
 
-    /// Distinct realtime model for the preset family (#57), defaulted
-    /// separately from the batch `model`: voxtral is the only preset
-    /// with a realtime sibling today.
-    public var realtimeModel: String? {
-        switch self {
-        case .voxtral: MistralRealtimeSTTEngine.defaultRealtimeModel
-        case .fireworks, .together: nil
-        }
-    }
-
     public func makeConfig(apiKey: String?) -> OpenAICompatibleConfig {
         OpenAICompatibleConfig(baseURL: baseURL, apiKey: apiKey, model: model)
     }

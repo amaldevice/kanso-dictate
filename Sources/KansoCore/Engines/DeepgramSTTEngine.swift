@@ -298,13 +298,7 @@ extension DeepgramSTTEngine: LiveStreamingEngine {
     /// `Metadata`, `UtteranceEnd`, and unknown message types are ignored;
     /// `Error`-type messages and malformed JSON throw stream errors.
     public static func parseLiveEvent(_ message: WebSocketMessage) throws -> PushTranscriptEvent {
-        let data: Data
-        switch message {
-        case .string(let text):
-            data = Data(text.utf8)
-        case .data(let bytes):
-            data = bytes
-        }
+        let data = message.data
         struct Alternative: Decodable {
             let transcript: String?
         }

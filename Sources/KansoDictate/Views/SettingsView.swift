@@ -51,18 +51,18 @@ public final class SettingsViewModel: ObservableObject {
         self.baseURL = UserDefaults.standard.string(forKey: "stt_base_url") ?? "https://api.groq.com/openai/v1"
         self.apiKey = UserDefaults.standard.string(forKey: "stt_api_key") ?? ""
         self.modelName = UserDefaults.standard.string(forKey: "stt_model") ?? "whisper-large-v3-turbo"
-        self.mistralRealtimeEnabled = UserDefaults.standard.bool(forKey: "mistral_realtime_enabled")
-        self.mistralRealtimeModel = UserDefaults.standard.string(forKey: "mistral_realtime_model") ?? MistralRealtimeSTTEngine.defaultRealtimeModel
+        self.mistralRealtimeEnabled = UserDefaults.standard.bool(forKey: DictationCoordinator.mistralRealtimeEnabledDefaultsKey)
+        self.mistralRealtimeModel = UserDefaults.standard.string(forKey: DictationCoordinator.mistralRealtimeModelDefaultsKey) ?? MistralRealtimeSTTEngine.defaultRealtimeModel
         self.modelVariant = UserDefaults.standard.string(forKey: "whisperkit_model_variant") ?? "openai_whisper-base"
         self.cacheDirectory = UserDefaults.standard.string(forKey: "whisperkit_cache_directory") ?? WhisperKitConfig.defaultDownloadBase.path
         self.geminiApiKey = UserDefaults.standard.string(forKey: "gemini_api_key") ?? ""
         self.geminiModel = UserDefaults.standard.string(forKey: "gemini_model") ?? GeminiSTTConfig.defaultModel
-        self.geminiLiveModel = UserDefaults.standard.string(forKey: "gemini_live_model") ?? GeminiSTTConfig.defaultLiveModel
+        self.geminiLiveModel = UserDefaults.standard.string(forKey: DictationCoordinator.geminiLiveModelDefaultsKey) ?? GeminiSTTConfig.defaultLiveModel
         self.deepgramApiKey = UserDefaults.standard.string(forKey: "deepgram_api_key") ?? ""
         self.deepgramModel = UserDefaults.standard.string(forKey: "deepgram_model") ?? DeepgramSTTConfig.defaultModel
         self.cloudflareAccountID = UserDefaults.standard.string(forKey: "cloudflare_account_id") ?? ""
         self.cloudflareApiToken = UserDefaults.standard.string(forKey: "cloudflare_api_token") ?? ""
-        self.cloudflareLiveModel = UserDefaults.standard.string(forKey: "cloudflare_live_model") ?? CloudflareSTTConfig.defaultLiveModel
+        self.cloudflareLiveModel = UserDefaults.standard.string(forKey: DictationCoordinator.cloudflareLiveModelDefaultsKey) ?? CloudflareSTTConfig.defaultLiveModel
         self.assemblyaiApiKey = UserDefaults.standard.string(forKey: "assemblyai_api_key") ?? ""
         self.assemblyaiModel = UserDefaults.standard.string(forKey: "assemblyai_model") ?? AssemblyAISTTConfig.defaultModel
         self.speechmaticsApiKey = UserDefaults.standard.string(forKey: "speechmatics_api_key") ?? ""
@@ -154,18 +154,18 @@ public final class SettingsViewModel: ObservableObject {
         UserDefaults.standard.set(baseURL, forKey: "stt_base_url")
         UserDefaults.standard.set(apiKey, forKey: "stt_api_key")
         UserDefaults.standard.set(modelName, forKey: "stt_model")
-        UserDefaults.standard.set(mistralRealtimeEnabled, forKey: "mistral_realtime_enabled")
-        UserDefaults.standard.set(mistralRealtimeModel, forKey: "mistral_realtime_model")
+        UserDefaults.standard.set(mistralRealtimeEnabled, forKey: DictationCoordinator.mistralRealtimeEnabledDefaultsKey)
+        UserDefaults.standard.set(mistralRealtimeModel, forKey: DictationCoordinator.mistralRealtimeModelDefaultsKey)
         UserDefaults.standard.set(modelVariant, forKey: "whisperkit_model_variant")
         UserDefaults.standard.set(cacheDirectory, forKey: "whisperkit_cache_directory")
         UserDefaults.standard.set(geminiApiKey, forKey: "gemini_api_key")
         UserDefaults.standard.set(geminiModel, forKey: "gemini_model")
-        UserDefaults.standard.set(geminiLiveModel, forKey: "gemini_live_model")
+        UserDefaults.standard.set(geminiLiveModel, forKey: DictationCoordinator.geminiLiveModelDefaultsKey)
         UserDefaults.standard.set(deepgramApiKey, forKey: "deepgram_api_key")
         UserDefaults.standard.set(deepgramModel, forKey: "deepgram_model")
         UserDefaults.standard.set(cloudflareAccountID, forKey: "cloudflare_account_id")
         UserDefaults.standard.set(cloudflareApiToken, forKey: "cloudflare_api_token")
-        UserDefaults.standard.set(cloudflareLiveModel, forKey: "cloudflare_live_model")
+        UserDefaults.standard.set(cloudflareLiveModel, forKey: DictationCoordinator.cloudflareLiveModelDefaultsKey)
         UserDefaults.standard.set(assemblyaiApiKey, forKey: "assemblyai_api_key")
         UserDefaults.standard.set(assemblyaiModel, forKey: "assemblyai_model")
         UserDefaults.standard.set(speechmaticsApiKey, forKey: "speechmatics_api_key")
@@ -351,7 +351,7 @@ public struct SettingsView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
 
-                    Text("Preview vs. paste (decided behaviour): the live preview shows Deepgram Nova-3 text, but on release in preview mode the pasted text comes from Cloudflare Whisper batch (@cf/openai/whisper-large-v3-turbo), so the final wording can differ from what you saw in the preview — the Whisper paste is authoritative. To paste the Deepgram finals directly as you speak instead (no batch paste), enable \"Insert text live into the target app\" — currently under the Whistle provider section above; it is the one global live-insertion toggle for every live-capable provider.")
+                    Text("Preview vs. paste (decided behaviour): the live preview shows Deepgram Nova-3 text, but on release in preview mode the pasted text comes from Cloudflare Whisper batch (@cf/openai/whisper-large-v3-turbo), so the final wording can differ from what you saw in the preview — the Whisper paste is authoritative. To paste the Deepgram finals directly as you speak instead (no batch paste), enable \"Insert text live into the target app\" below — it is the one global live-insertion toggle for every live-capable provider, shown here whenever the selected provider can stream live.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .assemblyai {

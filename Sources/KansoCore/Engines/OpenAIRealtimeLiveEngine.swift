@@ -107,7 +107,7 @@ public enum OpenAIRealtimeTranscription {
     /// before any audio (the bridge flushes queued audio only after
     /// the on-open messages). No language field is sent: the app has
     /// no per-provider language setting, so the session auto-detects.
-    public static func sessionUpdateMessage(model: String) -> WebSocketMessage {
+    public static func sessionUpdateMessage(model: String) throws -> WebSocketMessage {
         let payload: [String: Any] = [
             "type": "session.update",
             "session": [
@@ -121,11 +121,19 @@ public enum OpenAIRealtimeTranscription {
                 ] as [String: Any],
             ] as [String: Any],
         ]
-        if let data = try? JSONSerialization.data(withJSONObject: payload),
-           let json = String(data: data, encoding: .utf8) {
+        do {
+            let data = try JSONSerialization.data(withJSONObject: payload)
+            guard let json = String(data: data, encoding: .utf8) else {
+                throw STTError.decodingError("Could not encode OpenAI Realtime session.update as UTF-8.")
+            }
             return .string(json)
+        } catch let error as STTError {
+            throw error
+        } catch {
+            // Fail loudly: a bare `session.update` would leave the
+            // session unconfigured while audio streams anyway.
+            throw STTError.decodingError("Could not encode OpenAI Realtime session.update: \(error.localizedDescription)")
         }
-        return .string("{\"type\":\"session.update\"}")
     }
 
     /// One `input_audio_buffer.append` for a 16 kHz PCM16 frame:
@@ -175,11 +183,7 @@ public enum OpenAIRealtimeTranscription {
     }
 
     private static func serverEventType(of message: WebSocketMessage) -> String? {
-        let data: Data
-        switch message {
-        case .string(let text): data = Data(text.utf8)
-        case .data(let bytes): data = bytes
-        }
+        let data = message.data
         struct Envelope: Decodable { let type: String? }
         return (try? JSONDecoder().decode(Envelope.self, from: data))?.type
     }
@@ -189,7 +193,8 @@ public enum OpenAIRealtimeTranscription {
     /// surface as `.interim` with the accumulated pending text for
     /// the current item (never committed); the completed item's
     /// transcript surfaces as `.final` verbatim (authoritative, even
-    /// when it differs from the concatenated deltas). Session/buffer
+    /// when it differs from the concatenated deltas). `session.updated`
+    /// emits the setup-complete signal; other session/buffer
     /// lifecycle events are ignored; `error` and
     /// `...transcription.failed` throw stream errors, as does
     /// malformed JSON.
@@ -197,11 +202,7 @@ public enum OpenAIRealtimeTranscription {
         _ message: WebSocketMessage,
         accumulator: OpenAIRealtimeDeltaAccumulator
     ) throws -> PushTranscriptEvent {
-        let data: Data
-        switch message {
-        case .string(let text): data = Data(text.utf8)
-        case .data(let bytes): data = bytes
-        }
+        let data = message.data
         struct StreamError: Decodable {
             let message: String?
             let code: String?
@@ -220,6 +221,9 @@ public enum OpenAIRealtimeTranscription {
             throw STTError.decodingError("Malformed OpenAI Realtime live event: \(error.localizedDescription)")
         }
         switch decoded.type {
+        case "session.updated":
+            // Setup acknowledgement: releases setup-gated audio.
+            return .setupComplete
         case "conversation.item.input_audio_transcription.delta":
             guard let delta = decoded.delta else {
                 throw STTError.decodingError("OpenAI Realtime transcription delta missing delta text.")
@@ -380,6 +384,10 @@ public final class OpenAIRealtimeSTTEngine: LiveStreamingEngine, @unchecked Send
         let transport = try transportFactory.makeTransport(request: request)
         let accumulator = OpenAIRealtimeDeltaAccumulator()
         let model = resolvedTranscriptionModel
+        // Encoded eagerly so a serialization failure fails session
+        // setup loudly here instead of silently streaming audio
+        // into an unconfigured session.
+        let setupMessage = try OpenAIRealtimeTranscription.sessionUpdateMessage(model: model)
         let config = PushEventLiveSessionConfig(
             // 0.5 s of 16 kHz audio per append (before upsampling).
             frameSizeSamples: 8_000,
@@ -390,26 +398,18 @@ public final class OpenAIRealtimeSTTEngine: LiveStreamingEngine, @unchecked Send
                 [OpenAIRealtimeTranscription.audioAppendMessage(fromPCM16Frame: frame)]
             },
             onOpenMessages: {
-                [OpenAIRealtimeTranscription.sessionUpdateMessage(model: model)]
+                [setupMessage]
             },
             closeMessages: {
                 [.string(OpenAIRealtimeTranscription.commitMessage)]
             },
             isTerminalEvent: { message in
                 OpenAIRealtimeTranscription.isCompletedEvent(message)
-            }
+            },
+            // Audio waits for `session.updated`: the server must
+            // have applied the transcription session config first.
+            requiresSetupComplete: true
         )
         return PushEventLiveSession(transport: transport, config: config)
-    }
-
-    /// Parses one pushed Realtime message (see
-    /// `OpenAIRealtimeTranscription.parseLiveEvent`): deltas
-    /// accumulate into per-item pending text, the completed item's
-    /// transcript is the authoritative committed final.
-    public static func parseLiveEvent(
-        _ message: WebSocketMessage,
-        accumulator: OpenAIRealtimeDeltaAccumulator
-    ) throws -> PushTranscriptEvent {
-        try OpenAIRealtimeTranscription.parseLiveEvent(message, accumulator: accumulator)
     }
 }

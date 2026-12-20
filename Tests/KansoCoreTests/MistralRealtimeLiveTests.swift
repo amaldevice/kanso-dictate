@@ -393,9 +393,9 @@ private func testMistralCapabilityGating() {
     let fireworksEngine = DictationCoordinator.makeEngineFromPreferences(defaults: fireworksDefaults)
     assert(!DictationCoordinator.isLiveCapable(fireworksEngine), "Fireworks preset must stay batch-only")
 
-    // Preset separates batch and realtime model defaults distinctly.
+    // Batch preset model unchanged (the realtime model is selected
+    // separately in Settings, not carried on the preset).
     assert(STTRemotePreset.voxtral.model == "voxtral-mini-latest", "Batch preset model unchanged")
-    assert(STTRemotePreset.voxtral.realtimeModel == mzRealtimeModel, "Realtime model defaulted distinctly from the batch preset model")
 }
 
 // MARK: - Request shape / missing key
@@ -534,7 +534,10 @@ private func testMistralDoneTextWinsOverDeltas() async throws {
     let next = try await session.process(chunk: [0.1])
     assert(next.committedDelta.isEmpty, "Done text must be delivered exactly once, got [\(next.committedDelta)]")
 
-    await stopMistralSession(session, transport: transport)
+    // Cleanup stop still needs a post-release done: the mid-session
+    // segment done above committed its text but does not latch the
+    // drain (close-gated terminal, #57 fix).
+    await stopMistralSession(session, transport: transport, doneText: "Hello their.")
 }
 
 private func testMistralDoneAfterRelease() async throws {
@@ -546,6 +549,14 @@ private func testMistralDoneAfterRelease() async throws {
     transport.deliver(mzDeltaMessage("words"))
     _ = await mzPollPeek(session) { $0.pendingText == "tail words" }
     _ = try await session.process(chunk: [0.1, 0.2])
+
+    // A mid-session segment done commits its text but must NOT latch
+    // the stop drain: the flush below still waits for the done that
+    // answers input_audio.end (close-gated terminal, #57 fix).
+    transport.deliver(mzDoneMessage(text: "first segment."))
+    _ = await mzPollPeek(session) { $0.committedDelta == "first segment." }
+    let drainedSegment = try await session.process(chunk: [0.1])
+    assert(drainedSegment.committedDelta == "first segment.", "Segment done text must commit mid-session, got [\(drainedSegment.committedDelta)]")
 
     // Release: stop() sends input_audio.end, then the done event carries
     // the authoritative final text; no socket close needed to drain.
@@ -618,7 +629,7 @@ private func testMistralEventParser() {
     let updated = try! parser.parse(.string("{\"type\":\"session.updated\",\"session\":{}}"))
     assert(updated == .ignored, "session.updated must be ignored, got \(updated)")
 
-    assert(MistralRealtimeEventParser.isDoneEvent(mzDoneMessage(text: "x")), "transcription.done must be terminal")
+    assert(MistralRealtimeEventParser.isDoneEvent(mzDoneMessage(text: "x")), "transcription.done must be recognised as a done message")
     assert(!MistralRealtimeEventParser.isDoneEvent(mzDeltaMessage("x")), "deltas must not be terminal")
 
     var malformedThrown: Error?

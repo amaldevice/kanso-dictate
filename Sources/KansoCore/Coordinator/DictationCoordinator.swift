@@ -23,6 +23,12 @@ public final class DictationCoordinator: ObservableObject {
     /// Whistle-era key (`whistle_live_insertion_enabled`), read only as a
     /// migration fallback by `resolvedLiveInsertionEnabled(defaults:)`.
     public nonisolated static let legacyWhistleLiveInsertionEnabledDefaultsKey = "whistle_live_insertion_enabled"
+    /// Defaults keys for the live-capable providers' model selections,
+    /// shared by the factory below and `SettingsViewModel` load/save.
+    public nonisolated static let mistralRealtimeEnabledDefaultsKey = "mistral_realtime_enabled"
+    public nonisolated static let mistralRealtimeModelDefaultsKey = "mistral_realtime_model"
+    public nonisolated static let geminiLiveModelDefaultsKey = "gemini_live_model"
+    public nonisolated static let cloudflareLiveModelDefaultsKey = "cloudflare_live_model"
 
     /// Resolves the live-insertion preference: the generalized key wins
     /// when present, otherwise the legacy Whistle-era value is preserved,
@@ -231,9 +237,9 @@ public final class DictationCoordinator: ObservableObject {
             // other preset/endpoint return the plain batch engine
             // exactly as before, so live never silently attaches.
             let realtimeModel = MistralRealtimeSTTEngine.normalizedRealtimeModel(
-                defaults.string(forKey: "mistral_realtime_model")
+                defaults.string(forKey: mistralRealtimeModelDefaultsKey)
             )
-            if defaults.bool(forKey: "mistral_realtime_enabled"),
+            if defaults.bool(forKey: mistralRealtimeEnabledDefaultsKey),
                MistralRealtimeSTTEngine.isMistralBaseURL(config.baseURL),
                MistralRealtimeSTTEngine.isRealtimeModel(realtimeModel) {
                 return MistralRealtimeSTTEngine(config: config, realtimeModel: realtimeModel)
@@ -255,7 +261,7 @@ public final class DictationCoordinator: ObservableObject {
             // Distinct live-model key (#58): absent/blank falls back to the
             // `gemini-transcribe-live-1` default in the config init, and a
             // stored override never touches the batch `gemini_model` field.
-            let rawLiveModel = defaults.string(forKey: "gemini_live_model")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawLiveModel = defaults.string(forKey: geminiLiveModelDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let config = GeminiSTTConfig(
                 apiKey: (rawKey?.isEmpty == false) ? rawKey : nil,
                 model: trimmed.isEmpty ? GeminiSTTConfig.defaultModel : trimmed,
@@ -275,7 +281,7 @@ public final class DictationCoordinator: ObservableObject {
             let rawAccountID = defaults.string(forKey: "cloudflare_account_id")?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawToken = defaults.string(forKey: "cloudflare_api_token")?.trimmingCharacters(in: .whitespacesAndNewlines)
             // Absent/blank live-model key (existing users): migration-safe default.
-            let rawLiveModel = defaults.string(forKey: "cloudflare_live_model")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawLiveModel = defaults.string(forKey: cloudflareLiveModelDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let config = CloudflareSTTConfig(
                 accountID: (rawAccountID?.isEmpty == false) ? rawAccountID : nil,
                 apiToken: (rawToken?.isEmpty == false) ? rawToken : nil,
@@ -458,6 +464,15 @@ public final class DictationCoordinator: ObservableObject {
             var session: (any LiveStreamSession)?
             var insertionSession: LiveTextInjectorSession?
             do {
+                // No app-wide language preference exists yet: the
+                // only stored language key is Whistle's own
+                // `whistle_language`, read by the factory solely for
+                // the Whistle engine (and `WhistleConfig` drops codes
+                // Whistle doesn't support), so it is not an app-wide
+                // preference other engines read. Remote engines keep
+                // their auto-detection default here until Settings
+                // grows a real one; engines already pass a configured
+                // code through when they receive one.
                 let started = try await engine.makeLiveStreamSession(language: nil)
                 session = started
                 // Capability-gated upstream: this loop only runs when the

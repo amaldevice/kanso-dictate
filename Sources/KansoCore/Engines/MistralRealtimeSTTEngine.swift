@@ -16,13 +16,7 @@ public final class MistralRealtimeEventParser: @unchecked Sendable {
     public init() {}
 
     public func parse(_ message: WebSocketMessage) throws -> PushTranscriptEvent {
-        let data: Data
-        switch message {
-        case .string(let text):
-            data = Data(text.utf8)
-        case .data(let bytes):
-            data = bytes
-        }
+        let data = message.data
         struct ErrorDetail: Decodable {
             let message: String?
         }
@@ -63,16 +57,12 @@ public final class MistralRealtimeEventParser: @unchecked Sendable {
         return .ignored
     }
 
-    /// True for the `transcription.done` message that ends the session's
-    /// transcript (the bridge's stop-drain terminal event).
+    /// True for any `transcription.done` message. Mid-session segment
+    /// dones are not drain-terminal on their own: the live session
+    /// config below also requires the close signal (sent on release)
+    /// before a done completes the stop drain.
     public static func isDoneEvent(_ message: WebSocketMessage) -> Bool {
-        let data: Data
-        switch message {
-        case .string(let text):
-            data = Data(text.utf8)
-        case .data(let bytes):
-            data = bytes
-        }
+        let data = message.data
         struct TypeOnly: Decodable { let type: String? }
         return (try? JSONDecoder().decode(TypeOnly.self, from: data))?.type == "transcription.done"
     }
@@ -223,7 +213,7 @@ public final class MistralRealtimeSTTEngine: SpeechToTextEngine, @unchecked Send
         guard let key = trimmedKey else {
             throw STTError.httpError(statusCode: 401, message: "Missing Mistral API key. Paste one from Mistral Console in Settings.")
         }
-        return Self.buildLiveRequest(
+        return try Self.buildLiveRequest(
             baseURL: config.baseURL,
             realtimeModel: realtimeModel,
             authorizationHeader: "Bearer \(key)",
@@ -236,7 +226,7 @@ public final class MistralRealtimeSTTEngine: SpeechToTextEngine, @unchecked Send
         realtimeModel: String,
         authorizationHeader: String,
         timeoutInterval: TimeInterval
-    ) -> URLRequest {
+    ) throws -> URLRequest {
         var components = URLComponents()
         components.scheme = baseURL.scheme == "http" ? "ws" : "wss"
         components.host = baseURL.host
@@ -248,7 +238,10 @@ public final class MistralRealtimeSTTEngine: SpeechToTextEngine, @unchecked Send
         }
         components.path = path
         components.queryItems = [URLQueryItem(name: "model", value: realtimeModel)]
-        var request = URLRequest(url: components.url!)
+        guard let url = components.url else {
+            throw STTError.invalidEndpoint("Could not construct Mistral realtime URL from base URL '\(baseURL.absoluteString)'")
+        }
+        var request = URLRequest(url: url)
         request.timeoutInterval = timeoutInterval
         request.setValue(authorizationHeader, forHTTPHeaderField: "Authorization")
         return request
@@ -266,14 +259,47 @@ extension MistralRealtimeSTTEngine: LiveStreamingEngine {
         let parser = MistralRealtimeEventParser()
         let delay = targetStreamingDelayMs
         let sessionLanguage = language
+        let closeSignal = MistralCloseSignal()
         let config = PushEventLiveSessionConfig(
             frameSizeSamples: Self.frameSizeSamples,
             parseEvent: { try parser.parse($0) },
             audioMessages: { [Self.audioAppendMessage($0)] },
+            // Wire-order only: no setup-complete gating for Mistral.
+            // Its parser treats `session.updated` as ignored chatter
+            // rather than emitting a setup-complete signal, so audio
+            // readiness stays "session.update sent on open, before
+            // buffered audio" (unlike Gemini/OpenAI above).
             onOpenMessages: { [Self.sessionUpdateMessage(targetStreamingDelayMs: delay, language: sessionLanguage)] },
-            closeMessages: { [Self.inputAudioEndMessage] },
-            isTerminalEvent: { MistralRealtimeEventParser.isDoneEvent($0) }
+            closeMessages: {
+                closeSignal.fire()
+                return [Self.inputAudioEndMessage]
+            },
+            // Close-gated terminal (the ElevenLabs pattern): a
+            // `transcription.done` only completes the stop drain
+            // once release has sent `input_audio.end`. Mid-session
+            // segment dones still commit their text via `parse`, but
+            // must not latch the drain before the final done arrives.
+            isTerminalEvent: { message in
+                guard closeSignal.isFired else { return false }
+                return MistralRealtimeEventParser.isDoneEvent(message)
+            }
         )
         return PushEventLiveSession(transport: transport, config: config)
+    }
+}
+
+/// One-shot signal set by the bridge close hook so only a
+/// `transcription.done` answering `input_audio.end` completes the
+/// stop drain (earlier segment dones must not end it).
+private final class MistralCloseSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var fired = false
+
+    func fire() {
+        lock.withLock { fired = true }
+    }
+
+    var isFired: Bool {
+        lock.withLock { fired }
     }
 }

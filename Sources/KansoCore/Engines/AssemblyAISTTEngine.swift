@@ -270,7 +270,10 @@ public final class AssemblyAISTTEngine: SpeechToTextEngine, @unchecked Sendable 
 /// engine's concern. Audio is the recorder's PCM16 in frames of at
 /// most one second, sent as captured (the coordinator consumes the
 /// recorder chunk stream in real time); the bridge buffers pre-open
-/// audio in order and paces nothing itself. Streaming is billed per
+/// audio in order and paces sends to no faster than real time (at
+/// most ~1 s of audio ahead of the wall clock since the socket
+/// opened) so a pre-open burst cannot trip the server's
+/// transmission-rate limit. Streaming is billed per
 /// session duration and its language set is narrower than batch
 /// (Indonesian is not a streaming language) — surfaced in Settings
 /// and the README; batch remains the preview-mode paste and the
@@ -288,7 +291,11 @@ extension AssemblyAISTTEngine: LiveStreamingEngine {
             frameSizeSamples: 16_000,
             parseEvent: Self.parseLiveEvent,
             audioMessages: { [.data($0)] },
-            closeMessages: { [.string(Self.terminateMessage)] }
+            closeMessages: { [.string(Self.terminateMessage)] },
+            // #55 real-time pacing: steady-state 1 s recorder chunks
+            // are never delayed (each arrives ~1 s after the last);
+            // only a buffered burst runs into the pacing delay.
+            paceAudioToRealTime: true
         )
         return PushEventLiveSession(transport: transport, config: config)
     }
@@ -331,13 +338,7 @@ extension AssemblyAISTTEngine: LiveStreamingEngine {
     /// are ignored; `Error` messages throw a stream error and malformed
     /// JSON throws `decodingError`.
     public static func parseLiveEvent(_ message: WebSocketMessage) throws -> PushTranscriptEvent {
-        let data: Data
-        switch message {
-        case .string(let text):
-            data = Data(text.utf8)
-        case .data(let bytes):
-            data = bytes
-        }
+        let data = message.data
         struct LiveMessage: Decodable {
             let type: String?
             let message_type: String?
