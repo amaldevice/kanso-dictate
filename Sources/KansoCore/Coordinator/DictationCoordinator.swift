@@ -15,7 +15,7 @@ public enum DictationState: Sendable, Equatable {
 public final class DictationCoordinator: ObservableObject {
     /// UserDefaults key for the opt-in live-insertion setting. Generalized
     /// in #54: it applies to whichever provider conforms to
-    /// `LiveStreamingEngine` (Whistle and Deepgram today), never to a
+    /// `LiveStreamingEngine`, never to a
     /// hardcoded provider. Default off.
     public nonisolated static let liveInsertionEnabledDefaultsKey = "live_insertion_enabled"
     /// Whistle-era key (`whistle_live_insertion_enabled`), read only as a
@@ -69,7 +69,7 @@ public final class DictationCoordinator: ObservableObject {
     public var liveInsertionEnabled: Bool = false
 
     /// Whether live insertion is available for the active engine — it
-    /// conforms to `LiveStreamingEngine` (Whistle and Deepgram today).
+    /// conforms to `LiveStreamingEngine`.
     public var isLiveInsertionAvailable: Bool {
         Self.isLiveCapable(activeEngine)
     }
@@ -218,6 +218,21 @@ public final class DictationCoordinator: ObservableObject {
                 apiKey: (rawKey?.isEmpty == false) ? rawKey : nil,
                 model: trimmedModel.isEmpty ? "whisper-large-v3-turbo" : trimmedModel
             )
+            // Mistral Voxtral Realtime (#57): capability is conditional
+            // by construction — only an explicit realtime selection
+            // (Settings toggle) on a Mistral endpoint naming a
+            // realtime-family model builds the live-capable engine.
+            // The batch preset model (voxtral-mini-latest) and every
+            // other preset/endpoint return the plain batch engine
+            // exactly as before, so live never silently attaches.
+            let realtimeModel = MistralRealtimeSTTEngine.normalizedRealtimeModel(
+                defaults.string(forKey: "mistral_realtime_model")
+            )
+            if defaults.bool(forKey: "mistral_realtime_enabled"),
+               MistralRealtimeSTTEngine.isMistralBaseURL(config.baseURL),
+               MistralRealtimeSTTEngine.isRealtimeModel(realtimeModel) {
+                return MistralRealtimeSTTEngine(config: config, realtimeModel: realtimeModel)
+            }
             return OpenAICompatibleSTTEngine(config: config)
         case .gemini:
             let rawKey = defaults.string(forKey: "gemini_api_key")?.trimmingCharacters(in: .whitespacesAndNewlines)
