@@ -548,6 +548,20 @@ public final class DictationCoordinator: ObservableObject {
                 )
                 return
             }
+            // Preview freeze: fold the loop's stop-flush step (finals that
+            // arrived after the last chunk, e.g. drained after Deepgram's
+            // CloseStream) into the HUD text, so the preview freezes on
+            // the live-final text while the batch transcript is computed;
+            // the batch paste replaces it on delivery. Preview-only: the
+            // insertion path above already folds `liveFinalStep` into its
+            // full text, and folding here as well would double-append.
+            if let finalStep = self.liveFinalStep {
+                self.liveCommittedText = Self.joinedTranscript(
+                    self.liveCommittedText,
+                    finalStep.committedDelta
+                )
+                self.livePendingText = finalStep.pendingText
+            }
             let liveError = self.liveLoopError
             do {
                 let result = try await engine.transcribe(

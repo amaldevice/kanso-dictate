@@ -292,6 +292,8 @@ func runCoordinatorPipelineTests() async {
     print("✔ DictationCoordinator out-of-order stale completion across rapid cycles verified")
     await testLivePreviewStreamsAndFinalizesOnRelease()
     print("✔ DictationCoordinator live preview streaming and final flush verified")
+    await testLivePreviewFreezesOnFinalStepBeforeBatchPaste()
+    print("✔ DictationCoordinator live preview freezes on final step before batch paste verified")
     await testLiveMicroTapDiscardsPreview()
     print("✔ DictationCoordinator live micro-tap discards preview verified")
     await testLiveErrorFallsBackToBatch()
@@ -722,7 +724,7 @@ private func pollUntil(_ condition: () -> Bool) async {
 @MainActor
 private func makeLiveTestCoordinator(
     recorder: PipelineMockChunkRecorder,
-    engine: ControllableLiveEngine
+    engine: SpeechToTextEngine
 ) -> (coordinator: DictationCoordinator, historyStore: HistoryStore, cleanup: () -> Void) {
     let (coordinator, historyStore, cleanup) = makeTestCoordinator(recorder: recorder, engine: engine)
     return (coordinator, historyStore, cleanup)
@@ -770,6 +772,105 @@ private func testLivePreviewStreamsAndFinalizesOnRelease() async {
     assert(engine.sessions.count == 1 && engine.sessions.first?.stopCount == 1, "Session must be stopped exactly once")
     assert(coordinator.liveCommittedText.isEmpty && coordinator.livePendingText.isEmpty, "Preview must clear after completion")
     assert(coordinator.liveChunkLag == 0, "No chunk lag expected after completion, got \(coordinator.liveChunkLag)")
+}
+
+private final class GatedBatchLiveEngine: LiveStreamingEngine, @unchecked Sendable {
+    let identifier = "mock.live.gated"
+    let displayName = "Mock Gated Live Engine"
+    let isLocal = true
+
+    private let lock = NSLock()
+    private var _batchCallCount = 0
+    private var batchContinuation: CheckedContinuation<TranscriptionResult, Error>?
+    private var _sessions: [MockLiveSession] = []
+    var scriptedSteps: [LiveStreamStep] = []
+    var finalStep = LiveStreamStep(committedDelta: "", pendingText: "", language: "en")
+    var batchResultText = "gated batch transcript"
+
+    var batchCallCount: Int { lock.withLock { _batchCallCount } }
+    var sessions: [MockLiveSession] { lock.withLock { _sessions } }
+
+    func transcribe(
+        audioData: Data,
+        language: String?,
+        prompt: String?
+    ) async throws -> TranscriptionResult {
+        try await withCheckedThrowingContinuation { continuation in
+            lock.lock()
+            _batchCallCount += 1
+            batchContinuation = continuation
+            lock.unlock()
+        }
+    }
+
+    func resumeBatch() {
+        lock.lock()
+        let continuation = batchContinuation
+        batchContinuation = nil
+        lock.unlock()
+        continuation?.resume(returning: TranscriptionResult(
+            text: batchResultText,
+            durationSeconds: 1.0,
+            engineIdentifier: identifier,
+            timestamp: Date()
+        ))
+    }
+
+    func makeLiveStreamSession(language: String?) async throws -> any LiveStreamSession {
+        let session = MockLiveSession(steps: scriptedSteps, finalStep: finalStep)
+        lock.withLock { _sessions.append(session) }
+        return session
+    }
+}
+
+@MainActor
+private func testLivePreviewFreezesOnFinalStepBeforeBatchPaste() async {
+    let recorder = PipelineMockChunkRecorder(stubbedDuration: 2.0)
+    let engine = GatedBatchLiveEngine()
+    engine.scriptedSteps = [
+        LiveStreamStep(committedDelta: "Turn off the", pendingText: "lights please.", language: "en"),
+    ]
+    // Like a push provider's drained finals: only arrives via stop().
+    engine.finalStep = LiveStreamStep(committedDelta: " lights please.", pendingText: "", language: "en")
+    engine.batchResultText = "Turn off the lights please (batch)."
+    let (coordinator, historyStore, cleanup) = makeLiveTestCoordinator(recorder: recorder, engine: engine)
+    defer { cleanup() }
+
+    coordinator.startDictation()
+    recorder.pushChunk([0.1])
+    await pollUntil {
+        coordinator.liveCommittedText == "Turn off the" && coordinator.livePendingText == "lights please."
+    }
+    assert(coordinator.liveCommittedText == "Turn off the", "Got '\(coordinator.liveCommittedText)'")
+
+    coordinator.stopDictation()
+    assert(coordinator.state == .transcribing, "Release should enter .transcribing while flushing, got \(coordinator.state)")
+
+    // While the (gated) batch call is in flight, the preview must freeze on
+    // the live-final text: process committed plus the stop-flush delta.
+    await pollUntil { engine.batchCallCount == 1 }
+    assert(engine.batchCallCount == 1, "Batch call must be in flight while the preview is frozen")
+    assert(
+        coordinator.liveCommittedText == "Turn off the lights please.",
+        "Preview must freeze on live-final text before batch paste, got '\(coordinator.liveCommittedText)'"
+    )
+    assert(
+        coordinator.livePendingText.isEmpty,
+        "Freeze must apply the final step's pending snapshot, got '\(coordinator.livePendingText)'"
+    )
+
+    engine.resumeBatch()
+    await pollUntil { coordinator.state == .idle }
+    assert(coordinator.state == .idle, "Live cycle should finish at .idle, got \(coordinator.state)")
+    assert(
+        coordinator.lastTranscribedText == "Turn off the lights please (batch).",
+        "Batch text must replace the frozen preview exactly once, got '\(coordinator.lastTranscribedText)'"
+    )
+    assert(historyStore.records.count == 1, "Exactly one history record expected")
+    assert(historyStore.records.first?.text == "Turn off the lights please (batch).")
+    assert(engine.batchCallCount == 1, "Batch must run exactly once")
+    assert(engine.sessions.count == 1 && engine.sessions.first?.stopCount == 1, "Session must be stopped exactly once")
+    assert(coordinator.liveCommittedText.isEmpty && coordinator.livePendingText.isEmpty, "Preview must clear after completion")
 }
 
 @MainActor
