@@ -609,7 +609,7 @@ private func testMistralEventParser() {
     assert(delta2 == .interim("Hello"), "Deltas must accumulate into pending, got \(delta2)")
 
     let done = try! parser.parse(mzDoneMessage(text: "Hello!"))
-    assert(done == .final("Hello!"), "Done text must be final (authoritative over accumulated deltas), got \(done)")
+    assert(done == .final("Hello!", language: "en"), "Done text must be final (authoritative over accumulated deltas), got \(done)")
 
     // Accumulator resets after done: the next segment starts fresh.
     let nextDelta = try! parser.parse(mzDeltaMessage("Next"))
@@ -665,7 +665,23 @@ private func testMistralBatchPathUnchanged() async throws {
     let seenBody = LockedBox("")
     StubURLProtocol.requestHandler = { request in
         seenURL.withLock { $0 = request.url?.absoluteString }
-        seenBody.withLock { $0 = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? "" }
+        // URLSession may move the body onto httpBodyStream for protocol
+        // stubs; read whichever carrier holds it.
+        let bodyData: Data = {
+            if let httpBody = request.httpBody { return httpBody }
+            guard let stream = request.httpBodyStream else { return Data() }
+            stream.open()
+            defer { stream.close() }
+            var data = Data()
+            var buffer = [UInt8](repeating: 0, count: 8192)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                data.append(contentsOf: buffer[..<count])
+            }
+            return data
+        }()
+        seenBody.withLock { $0 = String(data: bodyData, encoding: .utf8) ?? "" }
         return (
             geminiHTTPResponse(url: request.url!, status: 200),
             Data("{\"text\":\"batch hello\",\"duration\":1.5}".utf8)
