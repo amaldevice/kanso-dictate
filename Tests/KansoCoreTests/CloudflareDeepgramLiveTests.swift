@@ -522,6 +522,7 @@ private func testCloudflareLivePreOpenBuffering() async throws {
     let result = await processTask.value
     guard case .success = result else {
         assertionFailure("Pre-open chunk must succeed after open, got \(result)")
+        return
     }
     let expected = [WebSocketMessage.data(PCM16Converter.pcm16Data(from: chunk))]
     assert(transport.sentMessages == expected, "Buffered audio must be sent once open, got \(transport.sentMessages)")

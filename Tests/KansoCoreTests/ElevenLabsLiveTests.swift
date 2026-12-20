@@ -740,6 +740,7 @@ private func testElevenLabsLivePreOpenBuffering() async throws {
     let result = await processTask.value
     guard case .success = result else {
         assertionFailure("Pre-open chunk must succeed after open, got \(result)")
+        return
     }
     let chunks = elSentAudioChunks(transport)
     assert(chunks.count == 2, "9000 samples must subdivide into 2 frames (8000+1000), got \(chunks.count)")

@@ -421,6 +421,7 @@ private func testPushBridgePreOpenBuffering() async throws {
     let result2 = await task2.value
     guard case .success = result1, case .success = result2 else {
         assertionFailure("Pre-open chunks must succeed after open: \(result1), \(result2)")
+        return
     }
     let expectedFrames =
         PCM16Converter.pcm16Frames(from: chunk1, frameSizeSamples: 2)

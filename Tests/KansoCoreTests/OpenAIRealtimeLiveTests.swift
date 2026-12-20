@@ -620,6 +620,7 @@ private func testOpenAIRealtimePreOpenBuffering() async throws {
     let result = await processTask.value
     guard case .success = result else {
         assertionFailure("Pre-open chunk must succeed after open, got \(result)")
+        return
     }
     let sent = transport.sentMessages
     assert(sent.count == 2, "Buffered flush must be session.update then one append, got \(sent)")

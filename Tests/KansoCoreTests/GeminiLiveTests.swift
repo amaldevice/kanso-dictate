@@ -466,6 +466,7 @@ private func testGeminiLivePreOpenBuffering() async throws {
     let result = await processTask.value
     guard case .success = result else {
         assertionFailure("Pre-open chunk must succeed after open, got \(result)")
+        return
     }
 
     // Wire order after open: session setup, manual activity-start, then

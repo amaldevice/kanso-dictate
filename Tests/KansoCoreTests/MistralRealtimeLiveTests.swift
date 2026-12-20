@@ -479,6 +479,7 @@ private func testMistralSessionUpdateBeforeAudio() async throws {
         let base64 = object["audio"] as? String ?? ""
         guard let frameData = Data(base64Encoded: base64) else {
             assertionFailure("input_audio.append audio must be base64, got [\(base64)]")
+            return
         }
         assert(frameData.count == 3200, "Each 1600-sample frame must be 3200 PCM16 bytes, got \(frameData.count)")
         decodedPCM.append(frameData)
