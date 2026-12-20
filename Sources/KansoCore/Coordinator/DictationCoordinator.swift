@@ -218,7 +218,17 @@ public final class DictationCoordinator: ObservableObject {
                 apiKey: (rawKey?.isEmpty == false) ? rawKey : nil,
                 model: trimmedModel.isEmpty ? "whisper-large-v3-turbo" : trimmedModel
             )
-            return OpenAICompatibleSTTEngine(config: config)
+            let batchEngine = OpenAICompatibleSTTEngine(config: config)
+            // #59: live exposes only for a qualifying OpenAI Realtime
+            // configuration (OpenAI endpoint + realtime-capable
+            // transcription model). The live wrapper conforms to
+            // LiveStreamingEngine — the seam the coordinator and the
+            // Settings toggle gate on — while every other remote
+            // config keeps the plain batch-only engine unchanged.
+            if OpenAIRealtimeTranscription.qualifies(baseURL: config.baseURL, model: config.model) {
+                return OpenAIRealtimeSTTEngine(batchEngine: batchEngine)
+            }
+            return batchEngine
         case .gemini:
             let rawKey = defaults.string(forKey: "gemini_api_key")?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawModel = defaults.string(forKey: "gemini_model") ?? GeminiSTTConfig.defaultModel
