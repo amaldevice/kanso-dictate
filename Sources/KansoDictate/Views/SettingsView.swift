@@ -326,7 +326,7 @@ public struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: viewModel.revaiModel) { viewModel.save() }
 
-                    Text("Cloud transcription via Rev.ai 5 free hours. Audio leaves the device, unlike Local mode.")
+                    Text("Cloud transcription via Rev.ai 5 free hours. Audio leaves the device, unlike Local mode. Live streaming (preview + opt-in live insertion) also sends audio to Rev.ai as you speak and is billed per stream (15-second minimum; max 10 concurrent streams). Streaming language follows batch: the configured code if set, otherwise Rev.ai's English default — streaming has no auto-detection.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .elevenlabs {
