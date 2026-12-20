@@ -168,13 +168,14 @@ private func testLiveCapableGatingByEngine() {
 
 private func testLiveCapableGatingByProviderMode() {
     // The factory-built engine for each mode decides capability: Whistle,
-    // Deepgram (#53), and Cloudflare (#62, Deepgram over the Workers AI
-    // route) stream live; every batch-only mode (local WhisperKit and the
-    // remaining remote providers) does not.
+    // Deepgram (#53), Cloudflare (#62, Deepgram over the Workers AI
+    // route), and AssemblyAI (#55, v3 streaming) stream live; every
+    // batch-only mode (local WhisperKit and the remaining remote
+    // providers) does not.
     let (defaults, suite) = makeSuiteDefaults()
     defer { defaults.removePersistentDomain(forName: suite) }
     for mode in STTProviderMode.allCases {
-        let expected = mode == .whistle || mode == .deepgram || mode == .cloudflare
+        let expected = mode == .whistle || mode == .deepgram || mode == .cloudflare || mode == .assemblyai
         let capable = DictationCoordinator.isLiveCapable(providerMode: mode, defaults: defaults)
         assert(
             capable == expected,
