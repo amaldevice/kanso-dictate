@@ -305,6 +305,14 @@ public struct SettingsView: View {
                     Text("Cloud transcription via AssemblyAI $50 credit (no card). Audio leaves the device, unlike Local mode.")
                         .font(.caption)
                         .foregroundColor(.secondary)
+
+                    Text("Live preview/insertion: while recording, audio also streams to AssemblyAI's v3 streaming endpoint (with the generalized live-insertion toggle on, finished turns paste live; off, the batch transcript pastes on release). The model above stays the batch model — live streaming uses a mapped streaming model (universal-2 → assemblyai-stt-3-7-realtime). Streaming is billed per session duration (how long the connection stays open, not just audio sent), so sessions end when you release the trigger.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Text("Streaming language limitation: AssemblyAI's streaming languages are narrower than its batch set — Indonesian is not supported for streaming (other batch-only languages aren't either). Live preview/insertion therefore only works well for supported streaming languages; batch transcription on release (preview mode) still covers Indonesian and the other batch languages.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .speechmatics {
                     SecureField("API Key (Speechmatics):", text: $viewModel.speechmaticsApiKey)
                         .textFieldStyle(.roundedBorder)
