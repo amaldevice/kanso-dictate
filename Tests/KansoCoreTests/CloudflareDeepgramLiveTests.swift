@@ -113,6 +113,7 @@ private func cfPollPeek(
     return last
 }
 
+@MainActor
 private func cfPollUntil(_ condition: () -> Bool) async -> Bool {
     for _ in 0..<100 {
         if condition() { return true }
@@ -454,6 +455,7 @@ private func testCloudflareLiveSharedFixtures() async throws {
     // Multiple finals between chunks drain in arrival order, exactly once.
     transport.deliver(cfResultsMessage(transcript: "one", isFinal: true))
     transport.deliver(cfResultsMessage(transcript: " two", isFinal: true))
+    peeked = await cfPollPeek(session) { $0.committedDelta == "Hello world one two" }
     let step = try await session.process(chunk: [0.1])
     assert(step.committedDelta == "Hello world one two", "Finals must append in arrival order, got [\(step.committedDelta)]")
     let next = try await session.process(chunk: [0.1])
@@ -674,6 +676,20 @@ private func cfCoordinatorPollUntil(_ condition: () -> Bool) async {
     }
 }
 
+/// Pushes more chunks while polling: a delivered final is only drained by
+/// the bridge on the next `process`, and the receive loop may ingest it
+/// after an immediately-following chunk — repeated chunks make the
+/// coordinator-level assertions deterministic without changing semantics
+/// (extra chunks drain empty deltas; insertion is suffix-by-count).
+@MainActor
+private func cfPushChunksUntil(recorder: CloudflareChunkRecorder, _ condition: () -> Bool) async {
+    for _ in 0..<200 {
+        if condition() { return }
+        recorder.pushChunk([0.1])
+        try? await Task.sleep(nanoseconds: 20_000_000)
+    }
+}
+
 @MainActor
 private func makeCloudflareCoordinator(
     recorder: CloudflareChunkRecorder,
@@ -731,13 +747,11 @@ private func testCloudflareCoordinatorPreviewMismatch() async {
 
     recorder.pushChunk([0.1])
     transport.deliver(cfResultsMessage(transcript: "deepgram preview", isFinal: false))
-    recorder.pushChunk([0.1])
-    await cfCoordinatorPollUntil { coordinator.livePendingText == "deepgram preview" }
+    await cfPushChunksUntil(recorder: recorder) { coordinator.livePendingText == "deepgram preview" }
     assert(coordinator.livePendingText == "deepgram preview", "Deepgram interim must preview, got [\(coordinator.livePendingText)]")
 
     transport.deliver(cfResultsMessage(transcript: "Deepgram preview words", isFinal: true))
-    recorder.pushChunk([0.1])
-    await cfCoordinatorPollUntil { coordinator.liveCommittedText == "Deepgram preview words" }
+    await cfPushChunksUntil(recorder: recorder) { coordinator.liveCommittedText == "Deepgram preview words" }
     assert(coordinator.liveCommittedText == "Deepgram preview words", "Deepgram final must preview, got [\(coordinator.liveCommittedText)]")
     assert(pasteboard.string(forType: .string) == "ORIGINAL", "Preview mode must never insert into the target app")
 
@@ -796,19 +810,16 @@ private func testCloudflareCoordinatorLiveInsertion() async {
 
     recorder.pushChunk([0.1])
     transport.deliver(cfResultsMessage(transcript: "turn off the", isFinal: false))
-    recorder.pushChunk([0.1])
-    await cfCoordinatorPollUntil { coordinator.livePendingText == "turn off the" }
+    await cfPushChunksUntil(recorder: recorder) { coordinator.livePendingText == "turn off the" }
     assert(coordinator.liveInsertedText.isEmpty, "Pending must never be inserted")
     assert(pasteboard.string(forType: .string) == "ORIGINAL", "Clipboard untouched until first commit")
 
     transport.deliver(cfResultsMessage(transcript: "Turn off the", isFinal: true))
-    recorder.pushChunk([0.1])
-    await cfCoordinatorPollUntil { coordinator.liveInsertedText == "Turn off the" }
+    await cfPushChunksUntil(recorder: recorder) { coordinator.liveInsertedText == "Turn off the" }
     assert(pasteboard.string(forType: .string) == "Turn off the", "First Deepgram final must be staged, got '\(pasteboard.string(forType: .string) ?? "nil")'")
 
     transport.deliver(cfResultsMessage(transcript: "kitchen lights.", isFinal: true))
-    recorder.pushChunk([0.1])
-    await cfCoordinatorPollUntil { coordinator.liveInsertedText == "Turn off the kitchen lights." }
+    await cfPushChunksUntil(recorder: recorder) { coordinator.liveInsertedText == "Turn off the kitchen lights." }
     assert(coordinator.liveInsertedText == "Turn off the kitchen lights.", "Second final must append, got [\(coordinator.liveInsertedText)]")
 
     coordinator.stopDictation()
