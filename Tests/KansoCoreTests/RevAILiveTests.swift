@@ -53,7 +53,12 @@ private func revAIHypothesisMessage(
 }
 
 private func revAIPartialMessage(words: [String]) -> WebSocketMessage {
-    revAIHypothesisMessage(type: "partial", elements: words.map { (kind: "text", value: $0) })
+    var elements: [(kind: String, value: String)] = []
+    for (index, word) in words.enumerated() {
+        if index > 0 { elements.append((kind: "punct", value: " ")) }
+        elements.append((kind: "text", value: word))
+    }
+    return revAIHypothesisMessage(type: "partial", elements: elements)
 }
 
 private func revAIFinalMessage(elements: [(kind: String, value: String)]) -> WebSocketMessage {
@@ -511,6 +516,7 @@ private func testRevAILiveRecordedFinalsReconstructExactly() async throws {
     transport.deliver(revAIPartialMessage(words: ["Turn", "off", "the", "li"]))
     _ = await revPollPeek(session) { $0.pendingText == "Turn off the li" }
     transport.deliver(revAIPartialMessage(words: ["Turn", "off", "the"]))
+    _ = await revPollPeek(session) { $0.pendingText == "Turn off the" }
     var step = try await session.process(chunk: [0.1])
     assert(step.committedDelta.isEmpty, "Mid-segment partial must commit nothing, got [\(step.committedDelta)]")
     assert(step.pendingText == "Turn off the", "Shortened partial must snapshot pending, got [\(step.pendingText)]")

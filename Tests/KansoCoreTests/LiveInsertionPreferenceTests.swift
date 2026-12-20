@@ -174,7 +174,7 @@ private func testLiveCapableGatingByProviderMode() {
     let (defaults, suite) = makeSuiteDefaults()
     defer { defaults.removePersistentDomain(forName: suite) }
     for mode in STTProviderMode.allCases {
-        let expected = mode == .whistle || mode == .deepgram || mode == .cloudflare
+        let expected = mode == .whistle || mode == .deepgram || mode == .cloudflare || mode == .revai
         let capable = DictationCoordinator.isLiveCapable(providerMode: mode, defaults: defaults)
         assert(
             capable == expected,
