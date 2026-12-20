@@ -13,9 +13,40 @@ public enum DictationState: Sendable, Equatable {
 /// Central coordinator driving audio recording, transcription, text injection, and persistence.
 @MainActor
 public final class DictationCoordinator: ObservableObject {
-    /// UserDefaults key for the opt-in Whistle live-insertion setting.
-    /// Only takes effect with a `LiveStreamingEngine` provider (Whistle today).
-    public static let liveInsertionEnabledDefaultsKey = "whistle_live_insertion_enabled"
+    /// UserDefaults key for the opt-in live-insertion setting. Generalized
+    /// in #54: it applies to whichever provider conforms to
+    /// `LiveStreamingEngine` (Whistle, Deepgram, Cloudflare,
+    /// AssemblyAI, Speechmatics, Gemini today; Mistral Voxtral
+    /// Realtime conditionally), never to a hardcoded provider.
+    /// Default off.
+    public nonisolated static let liveInsertionEnabledDefaultsKey = "live_insertion_enabled"
+    /// Whistle-era key (`whistle_live_insertion_enabled`), read only as a
+    /// migration fallback by `resolvedLiveInsertionEnabled(defaults:)`.
+    public nonisolated static let legacyWhistleLiveInsertionEnabledDefaultsKey = "whistle_live_insertion_enabled"
+    /// Defaults keys for the live-capable providers' model selections,
+    /// shared by the factory below and `SettingsViewModel` load/save.
+    public nonisolated static let mistralRealtimeEnabledDefaultsKey = "mistral_realtime_enabled"
+    public nonisolated static let mistralRealtimeModelDefaultsKey = "mistral_realtime_model"
+    public nonisolated static let geminiLiveModelDefaultsKey = "gemini_live_model"
+    public nonisolated static let cloudflareLiveModelDefaultsKey = "cloudflare_live_model"
+
+    /// Resolves the live-insertion preference: the generalized key wins
+    /// when present, otherwise the legacy Whistle-era value is preserved,
+    /// otherwise off. Pure read — Settings `save()` completes the
+    /// migration by writing the new key and removing the legacy one.
+    public nonisolated static func resolvedLiveInsertionEnabled(defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: liveInsertionEnabledDefaultsKey) != nil {
+            return defaults.bool(forKey: liveInsertionEnabledDefaultsKey)
+        }
+        return defaults.bool(forKey: legacyWhistleLiveInsertionEnabledDefaultsKey)
+    }
+
+    /// Whether live insertion can apply for `engine`: purely whether it
+    /// conforms to `LiveStreamingEngine` (the capability seam), so every
+    /// live-capable provider shares the one insertion path.
+    public nonisolated static func isLiveCapable(_ engine: any SpeechToTextEngine) -> Bool {
+        (engine as? any LiveStreamingEngine) != nil
+    }
     @Published public private(set) var state: DictationState = .idle {
         didSet {
             if case .error(let message) = state {
@@ -39,10 +70,19 @@ public final class DictationCoordinator: ObservableObject {
     /// front mid-dictation. The preview continues; nothing more is inserted.
     @Published public private(set) var liveInsertionPaused: Bool = false
 
-    /// Opt-in live insertion (Whistle provider only, default off). When on,
-    /// committed deltas paste into the target app during recording instead of
-    /// preview-only + batch paste on release. Driven by preferences.
+    /// Opt-in live insertion (default off), for whichever provider is
+    /// live-capable. When on, committed deltas paste into the target app
+    /// during recording instead of preview-only + batch paste on release.
+    /// Driven by preferences; see `resolvedLiveInsertionEnabled(defaults:)`.
     public var liveInsertionEnabled: Bool = false
+
+    /// Whether live insertion is available for the active engine — it
+    /// conforms to `LiveStreamingEngine` (Whistle, Deepgram,
+    /// Cloudflare, AssemblyAI, Speechmatics, Gemini today; Mistral
+    /// Voxtral Realtime conditionally).
+    public var isLiveInsertionAvailable: Bool {
+        Self.isLiveCapable(activeEngine)
+    }
 
     /// Maximum recording length before the session is force-stopped
     /// (5 minutes default). A near-limit warning publishes shortly before.
@@ -86,9 +126,7 @@ public final class DictationCoordinator: ObservableObject {
         self.injector = injector
         self.historyStore = historyStore
         self.activeEngine = Self.makeEngineFromPreferences()
-        self.liveInsertionEnabled = UserDefaults.standard.bool(
-            forKey: Self.liveInsertionEnabledDefaultsKey
-        )
+        self.liveInsertionEnabled = Self.resolvedLiveInsertionEnabled()
     }
 
     public init(
@@ -101,9 +139,7 @@ public final class DictationCoordinator: ObservableObject {
         self.injector = injector
         self.historyStore = historyStore
         self.activeEngine = activeEngine
-        self.liveInsertionEnabled = UserDefaults.standard.bool(
-            forKey: Self.liveInsertionEnabledDefaultsKey
-        )
+        self.liveInsertionEnabled = Self.resolvedLiveInsertionEnabled()
     }
 
     /// Sets or switches the active speech-to-text engine dynamically.
@@ -149,6 +185,19 @@ public final class DictationCoordinator: ObservableObject {
     nonisolated public static func makeEngineFromPreferences(defaults: UserDefaults = .standard) -> any SpeechToTextEngine {
         let rawMode = defaults.string(forKey: "stt_provider_mode") ?? STTProviderMode.remote.rawValue
         let mode = STTProviderMode(rawValue: rawMode) ?? .remote
+        return makeEngine(mode: mode, defaults: defaults)
+    }
+
+    /// Whether the engine the factory builds for `mode` conforms to
+    /// `LiveStreamingEngine` — the capability question Settings asks to
+    /// decide live-insertion availability without a provider allowlist.
+    /// Conditional future providers extend this by making their factory
+    /// engine conform only when configured for streaming.
+    nonisolated public static func isLiveCapable(providerMode: STTProviderMode, defaults: UserDefaults = .standard) -> Bool {
+        isLiveCapable(makeEngine(mode: providerMode, defaults: defaults))
+    }
+
+    nonisolated private static func makeEngine(mode: STTProviderMode, defaults: UserDefaults) -> any SpeechToTextEngine {
         switch mode {
         case .local:
             let variant = defaults.string(forKey: "whisperkit_model_variant") ?? "openai_whisper-base"
@@ -179,14 +228,44 @@ public final class DictationCoordinator: ObservableObject {
                 apiKey: (rawKey?.isEmpty == false) ? rawKey : nil,
                 model: trimmedModel.isEmpty ? "whisper-large-v3-turbo" : trimmedModel
             )
-            return OpenAICompatibleSTTEngine(config: config)
+            let batchEngine = OpenAICompatibleSTTEngine(config: config)
+            // Mistral Voxtral Realtime (#57): capability is conditional
+            // by construction — only an explicit realtime selection
+            // (Settings toggle) on a Mistral endpoint naming a
+            // realtime-family model builds the live-capable engine.
+            // The batch preset model (voxtral-mini-latest) and every
+            // other preset/endpoint return the plain batch engine
+            // exactly as before, so live never silently attaches.
+            let realtimeModel = MistralRealtimeSTTEngine.normalizedRealtimeModel(
+                defaults.string(forKey: mistralRealtimeModelDefaultsKey)
+            )
+            if defaults.bool(forKey: mistralRealtimeEnabledDefaultsKey),
+               MistralRealtimeSTTEngine.isMistralBaseURL(config.baseURL),
+               MistralRealtimeSTTEngine.isRealtimeModel(realtimeModel) {
+                return MistralRealtimeSTTEngine(config: config, realtimeModel: realtimeModel)
+            }
+            // #59: live exposes only for a qualifying OpenAI Realtime
+            // configuration (OpenAI endpoint + realtime-capable
+            // transcription model). The live wrapper conforms to
+            // LiveStreamingEngine — the seam the coordinator and the
+            // Settings toggle gate on — while every other remote
+            // config keeps the plain batch-only engine unchanged.
+            if OpenAIRealtimeTranscription.qualifies(baseURL: config.baseURL, model: config.model) {
+                return OpenAIRealtimeSTTEngine(batchEngine: batchEngine)
+            }
+            return batchEngine
         case .gemini:
             let rawKey = defaults.string(forKey: "gemini_api_key")?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawModel = defaults.string(forKey: "gemini_model") ?? GeminiSTTConfig.defaultModel
             let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Distinct live-model key (#58): absent/blank falls back to the
+            // `gemini-transcribe-live-1` default in the config init, and a
+            // stored override never touches the batch `gemini_model` field.
+            let rawLiveModel = defaults.string(forKey: geminiLiveModelDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let config = GeminiSTTConfig(
                 apiKey: (rawKey?.isEmpty == false) ? rawKey : nil,
-                model: trimmed.isEmpty ? GeminiSTTConfig.defaultModel : trimmed
+                model: trimmed.isEmpty ? GeminiSTTConfig.defaultModel : trimmed,
+                liveModel: rawLiveModel ?? GeminiSTTConfig.defaultLiveModel
             )
             return GeminiSTTEngine(config: config)
         case .deepgram:
@@ -201,9 +280,12 @@ public final class DictationCoordinator: ObservableObject {
         case .cloudflare:
             let rawAccountID = defaults.string(forKey: "cloudflare_account_id")?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawToken = defaults.string(forKey: "cloudflare_api_token")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Absent/blank live-model key (existing users): migration-safe default.
+            let rawLiveModel = defaults.string(forKey: cloudflareLiveModelDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let config = CloudflareSTTConfig(
                 accountID: (rawAccountID?.isEmpty == false) ? rawAccountID : nil,
-                apiToken: (rawToken?.isEmpty == false) ? rawToken : nil
+                apiToken: (rawToken?.isEmpty == false) ? rawToken : nil,
+                liveModel: CloudflareSTTConfig.normalizedLiveModel(rawLiveModel)
             )
             return CloudflareSTTEngine(config: config)
         case .assemblyai:
@@ -247,7 +329,7 @@ public final class DictationCoordinator: ObservableObject {
 
     /// Configures the active engine based on preferences in `UserDefaults`.
     public func configureEngineFromPreferences(defaults: UserDefaults = .standard) {
-        liveInsertionEnabled = defaults.bool(forKey: Self.liveInsertionEnabledDefaultsKey)
+        liveInsertionEnabled = Self.resolvedLiveInsertionEnabled(defaults: defaults)
         setEngine(Self.makeEngineFromPreferences(defaults: defaults))
     }
 
@@ -382,8 +464,20 @@ public final class DictationCoordinator: ObservableObject {
             var session: (any LiveStreamSession)?
             var insertionSession: LiveTextInjectorSession?
             do {
+                // No app-wide language preference exists yet: the
+                // only stored language key is Whistle's own
+                // `whistle_language`, read by the factory solely for
+                // the Whistle engine (and `WhistleConfig` drops codes
+                // Whistle doesn't support), so it is not an app-wide
+                // preference other engines read. Remote engines keep
+                // their auto-detection default here until Settings
+                // grows a real one; engines already pass a configured
+                // code through when they receive one.
                 let started = try await engine.makeLiveStreamSession(language: nil)
                 session = started
+                // Capability-gated upstream: this loop only runs when the
+                // active engine conforms to `LiveStreamingEngine`, so the
+                // generalized toggle needs no provider check here (#54).
                 if self.liveInsertionEnabled {
                     let injectorSession = self.injector.beginLiveSession()
                     insertionSession = injectorSession
@@ -547,6 +641,20 @@ public final class DictationCoordinator: ObservableObject {
                     insertion: insertion
                 )
                 return
+            }
+            // Preview freeze: fold the loop's stop-flush step (finals that
+            // arrived after the last chunk, e.g. drained after Deepgram's
+            // CloseStream) into the HUD text, so the preview freezes on
+            // the live-final text while the batch transcript is computed;
+            // the batch paste replaces it on delivery. Preview-only: the
+            // insertion path above already folds `liveFinalStep` into its
+            // full text, and folding here as well would double-append.
+            if let finalStep = self.liveFinalStep {
+                self.liveCommittedText = Self.joinedTranscript(
+                    self.liveCommittedText,
+                    finalStep.committedDelta
+                )
+                self.livePendingText = finalStep.pendingText
             }
             let liveError = self.liveLoopError
             do {

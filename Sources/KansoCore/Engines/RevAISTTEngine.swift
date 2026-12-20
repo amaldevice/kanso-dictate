@@ -28,7 +28,12 @@ public struct RevAISTTConfig: Sendable, Equatable {
 
 /// Remote STT engine backed by Rev.ai async jobs (`POST /speechtotext/v1/jobs`
 /// multipart, poll `GET /jobs/{id}`, fetch `GET /jobs/{id}/transcript`).
-/// Batch only — no streaming WebSocket in v1.
+/// Also conforms to `LiveStreamingEngine` (#61): live sessions stream
+/// Rev.ai partial/final hypotheses over a WebSocket while recording;
+/// whether finals preview-only in the HUD or insert live into the
+/// target app is the coordinator's generalized live-insertion
+/// preference. With that preference off, the unchanged batch path
+/// above produces the pasted text on release.
 public final class RevAISTTEngine: SpeechToTextEngine, @unchecked Sendable {
     public let identifier: String
     public let displayName: String
@@ -36,12 +41,18 @@ public final class RevAISTTEngine: SpeechToTextEngine, @unchecked Sendable {
     public let config: RevAISTTConfig
 
     private let session: URLSession
+    private let transportFactory: any WebSocketTransportFactory
 
-    public init(config: RevAISTTConfig, session: URLSession = .shared) {
+    public init(
+        config: RevAISTTConfig,
+        session: URLSession = .shared,
+        transportFactory: any WebSocketTransportFactory = URLSessionWebSocketTransportFactory()
+    ) {
         self.config = config
         self.identifier = "revai.\(config.model)"
         self.displayName = "Rev.ai (\(config.model))"
         self.session = session
+        self.transportFactory = transportFactory
     }
 
     private var trimmedKey: String? {
@@ -197,5 +208,145 @@ public final class RevAISTTEngine: SpeechToTextEngine, @unchecked Sendable {
             }
             return TranscriptionResult(text: raw.trimmingCharacters(in: .whitespacesAndNewlines), durationSeconds: fallbackDuration, engineIdentifier: identifier, timestamp: Date())
         } catch let err as STTError { throw err } catch { throw STTError.decodingError(error.localizedDescription) }
+    }
+}
+
+/// Live streaming (#61): the same engine streams Rev.ai
+/// partial/final hypotheses over `wss://api.rev.ai/speechtotext/v1/stream`
+/// while recording, beside the unchanged batch path.
+extension RevAISTTEngine: LiveStreamingEngine {
+    public static let baseStreamURL = URL(string: "wss://api.rev.ai/speechtotext/v1/stream")!
+
+    /// Raw-audio content type Rev's streaming endpoint expects for
+    /// 16 kHz mono S16LE PCM (the bridge's PCM16 frames).
+    public static let streamContentType = "audio/x-raw;layout=interleaved;rate=16000;format=S16LE;channels=1"
+
+    /// Rev's graceful end-of-audio signal: the text message `EOS`.
+    /// Per Rev's streaming docs the server answers it with the
+    /// trailing final hypothesis and then closes the socket; a
+    /// WebSocket close frame instead aborts with no final.
+    public static let endOfStreamMessage = "EOS"
+
+    public func makeLiveStreamSession(language: String?) async throws -> any LiveStreamSession {
+        let request = try buildLiveRequest(language: language)
+        return try Self.makeLiveSession(request: request, transportFactory: transportFactory)
+    }
+
+    /// Builds the push-event bridge for an already-built live
+    /// request: PCM16 audio frames, `EOS` close hook, drain on
+    /// server close after the trailing final (no terminal-event
+    /// predicate — the server closes the socket after EOS).
+    public static func makeLiveSession(
+        request: URLRequest,
+        transportFactory: any WebSocketTransportFactory
+    ) throws -> any LiveStreamSession {
+        let transport = try transportFactory.makeTransport(request: request)
+        let config = PushEventLiveSessionConfig(
+            frameSizeSamples: 16_000,
+            parseEvent: Self.parseLiveEvent,
+            audioMessages: { [.data($0)] },
+            closeMessages: { [.string(Self.endOfStreamMessage)] }
+        )
+        return PushEventLiveSession(transport: transport, config: config)
+    }
+
+    /// Streaming language (#61 recorded decision): mirror the batch
+    /// engine — send the configured code (trimmed), or omit the
+    /// parameter entirely when none is configured (the coordinator
+    /// passes `nil` in prod today, exactly as batch omits
+    /// `options.language`), so Rev applies its documented default
+    /// (`en`). Rev streaming offers no auto-detect mode, only fixed
+    /// codes, so nothing is invented here.
+    public static func resolvedStreamLanguage(_ language: String?) -> String? {
+        guard let language else { return nil }
+        let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Builds the streaming upgrade request: Rev's docs require the
+    /// stored access token as the `access_token` query parameter
+    /// (an invalid/absent token closes the socket with code 4001)
+    /// plus the raw-PCM `content_type`; the `Bearer` header the
+    /// batch path uses is sent as well. The batch `reverb` model is
+    /// an async-model name with no streaming counterpart, so no
+    /// transcriber is selected — the server default applies. A
+    /// missing token throws the same 401 as the batch builders,
+    /// before connecting, so the coordinator's live-error path
+    /// falls back to batch.
+    public func buildLiveRequest(language: String?) throws -> URLRequest {
+        guard let key = trimmedKey else {
+            throw STTError.httpError(statusCode: 401, message: "Missing Rev.ai access token. Paste one from the Rev.ai dashboard in Settings.")
+        }
+        var components = URLComponents(url: Self.baseStreamURL, resolvingAgainstBaseURL: false)!
+        var items = [
+            URLQueryItem(name: "access_token", value: key),
+            URLQueryItem(name: "content_type", value: Self.streamContentType),
+        ]
+        if let language = Self.resolvedStreamLanguage(language) {
+            items.append(URLQueryItem(name: "language", value: language))
+        }
+        components.queryItems = items
+        var request = URLRequest(url: components.url!)
+        request.timeoutInterval = config.timeoutInterval
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    /// Parses one pushed Rev.ai message into the bridge's event
+    /// model: `partial` hypotheses replace pending text for the
+    /// in-progress segment (a later partial supersedes — including
+    /// shortening — and is never committed); `final` hypotheses
+    /// append to committed text in order and are never revised.
+    /// Hypothesis text is the concatenation of `elements[].value`
+    /// verbatim (punct elements carry the spaces/periods), trimmed
+    /// at the edges; when a hypothesis instead offers
+    /// alternatives/hypotheses, the best (first) transcript wins.
+    /// `connected` and unknown message types are ignored;
+    /// error messages and malformed JSON throw stream errors.
+    public static func parseLiveEvent(_ message: WebSocketMessage) throws -> PushTranscriptEvent {
+        let data = message.data
+        struct Element: Decodable {
+            let value: String?
+        }
+        struct Alternative: Decodable {
+            let transcript: String?
+            let text: String?
+        }
+        struct LiveMessage: Decodable {
+            let type: String?
+            let elements: [Element]?
+            let alternatives: [Alternative]?
+            let hypotheses: [Alternative]?
+            let message: String?
+            let error: String?
+        }
+        let decoded: LiveMessage
+        do {
+            decoded = try JSONDecoder().decode(LiveMessage.self, from: data)
+        } catch {
+            throw STTError.decodingError("Malformed Rev.ai live event: \(error.localizedDescription)")
+        }
+        let errorDetail = decoded.message ?? decoded.error ?? "unknown stream error"
+        switch decoded.type {
+        case "partial", "final":
+            let text: String
+            if let elements = decoded.elements {
+                text = elements.compactMap { $0.value }.joined()
+            } else if let best = (decoded.alternatives ?? decoded.hypotheses)?.first,
+                      let transcript = best.transcript ?? best.text {
+                text = transcript
+            } else {
+                throw STTError.decodingError("Rev.ai live hypothesis missing elements/alternatives.")
+            }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return decoded.type == "final" ? .final(trimmed) : .interim(trimmed)
+        case "error":
+            throw STTError.networkError("Rev.ai live stream error: \(errorDetail)")
+        default:
+            if let detail = decoded.error, !detail.isEmpty {
+                throw STTError.networkError("Rev.ai live stream error: \(detail)")
+            }
+            return .ignored
+        }
     }
 }

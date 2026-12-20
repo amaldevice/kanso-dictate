@@ -9,14 +9,18 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var baseURL: String
     @Published public var apiKey: String
     @Published public var modelName: String
+    @Published public var mistralRealtimeEnabled: Bool
+    @Published public var mistralRealtimeModel: String
     @Published public var modelVariant: String
     @Published public var cacheDirectory: String
     @Published public var geminiApiKey: String
     @Published public var geminiModel: String
+    @Published public var geminiLiveModel: String
     @Published public var deepgramApiKey: String
     @Published public var deepgramModel: String
     @Published public var cloudflareAccountID: String
     @Published public var cloudflareApiToken: String
+    @Published public var cloudflareLiveModel: String
     @Published public var assemblyaiApiKey: String
     @Published public var assemblyaiModel: String
     @Published public var speechmaticsApiKey: String
@@ -27,7 +31,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var elevenlabsModel: String
     @Published public var whistleLanguage: String
     @Published public var whistleKeywords: String
-    @Published public var whistleLiveInsertion: Bool
+    @Published public var liveInsertionEnabled: Bool
     @Published public var pttTrigger: PTTTriggerKey
     @Published public var triggerMode: PTTTriggerMode
     public let permissionCoordinator: PermissionPollingCoordinator
@@ -47,14 +51,18 @@ public final class SettingsViewModel: ObservableObject {
         self.baseURL = UserDefaults.standard.string(forKey: "stt_base_url") ?? "https://api.groq.com/openai/v1"
         self.apiKey = UserDefaults.standard.string(forKey: "stt_api_key") ?? ""
         self.modelName = UserDefaults.standard.string(forKey: "stt_model") ?? "whisper-large-v3-turbo"
+        self.mistralRealtimeEnabled = UserDefaults.standard.bool(forKey: DictationCoordinator.mistralRealtimeEnabledDefaultsKey)
+        self.mistralRealtimeModel = UserDefaults.standard.string(forKey: DictationCoordinator.mistralRealtimeModelDefaultsKey) ?? MistralRealtimeSTTEngine.defaultRealtimeModel
         self.modelVariant = UserDefaults.standard.string(forKey: "whisperkit_model_variant") ?? "openai_whisper-base"
         self.cacheDirectory = UserDefaults.standard.string(forKey: "whisperkit_cache_directory") ?? WhisperKitConfig.defaultDownloadBase.path
         self.geminiApiKey = UserDefaults.standard.string(forKey: "gemini_api_key") ?? ""
         self.geminiModel = UserDefaults.standard.string(forKey: "gemini_model") ?? GeminiSTTConfig.defaultModel
+        self.geminiLiveModel = UserDefaults.standard.string(forKey: DictationCoordinator.geminiLiveModelDefaultsKey) ?? GeminiSTTConfig.defaultLiveModel
         self.deepgramApiKey = UserDefaults.standard.string(forKey: "deepgram_api_key") ?? ""
         self.deepgramModel = UserDefaults.standard.string(forKey: "deepgram_model") ?? DeepgramSTTConfig.defaultModel
         self.cloudflareAccountID = UserDefaults.standard.string(forKey: "cloudflare_account_id") ?? ""
         self.cloudflareApiToken = UserDefaults.standard.string(forKey: "cloudflare_api_token") ?? ""
+        self.cloudflareLiveModel = UserDefaults.standard.string(forKey: DictationCoordinator.cloudflareLiveModelDefaultsKey) ?? CloudflareSTTConfig.defaultLiveModel
         self.assemblyaiApiKey = UserDefaults.standard.string(forKey: "assemblyai_api_key") ?? ""
         self.assemblyaiModel = UserDefaults.standard.string(forKey: "assemblyai_model") ?? AssemblyAISTTConfig.defaultModel
         self.speechmaticsApiKey = UserDefaults.standard.string(forKey: "speechmatics_api_key") ?? ""
@@ -65,9 +73,7 @@ public final class SettingsViewModel: ObservableObject {
         self.elevenlabsModel = UserDefaults.standard.string(forKey: "elevenlabs_model") ?? ElevenLabsSTTConfig.defaultModel
         self.whistleLanguage = UserDefaults.standard.string(forKey: "whistle_language") ?? ""
         self.whistleKeywords = UserDefaults.standard.string(forKey: "whistle_keywords") ?? ""
-        self.whistleLiveInsertion = UserDefaults.standard.bool(
-            forKey: DictationCoordinator.liveInsertionEnabledDefaultsKey
-        )
+        self.liveInsertionEnabled = DictationCoordinator.resolvedLiveInsertionEnabled()
     }
 
     @Published public var whistleModelStatusText: String = "Checking model…"
@@ -77,6 +83,40 @@ public final class SettingsViewModel: ObservableObject {
     public var whistleDownloadButtonTitle: String {
         if whistleIsDownloading { return "Downloading…" }
         return whistleModelStatus == .ready ? "Model Downloaded" : "Download Model Now"
+    }
+
+    /// Whether the selected provider can stream live (its factory-built
+    /// engine conforms to `LiveStreamingEngine`): Whistle, Deepgram,
+    /// Cloudflare, AssemblyAI, Speechmatics and Gemini conform today.
+    /// The generalized live-insertion toggle is shown exactly then —
+    /// availability derives from engine capability, not from a provider
+    /// list maintained in this view. For Remote this is conditional:
+    /// the factory builds a live engine only for an explicit realtime
+    /// selection on the Mistral endpoint (see `mistralRealtimeModeText`)
+    /// or a qualifying OpenAI Realtime config (OpenAI endpoint plus a
+    /// realtime-capable transcription model).
+    public var isLiveInsertionAvailable: Bool {
+        DictationCoordinator.isLiveCapable(providerMode: providerMode)
+    }
+
+    /// Whether the Remote base URL is Mistral's — the only endpoint the
+    /// Voxtral Realtime selection applies to.
+    public var isMistralBaseURL: Bool {
+        MistralRealtimeSTTEngine.isMistralBaseURLString(baseURL)
+    }
+
+    /// States which mode the selected model behaves in (#57): realtime
+    /// selections stream live; the batch preset model — and every
+    /// non-Mistral endpoint — keep today's batch behaviour exactly.
+    public var mistralRealtimeModeText: String {
+        let realtimeModelName = MistralRealtimeSTTEngine.normalizedRealtimeModel(mistralRealtimeModel)
+        if mistralRealtimeEnabled && MistralRealtimeSTTEngine.isRealtimeModel(realtimeModelName) {
+            return "Mode: Realtime — \(realtimeModelName) streams live over WebSocket for live preview (and live insertion if enabled below). Audio leaves the device to Mistral, and realtime sessions are billed per session in addition to batch pricing. In preview mode the batch (\(modelName)) text is still pasted on release. The default streaming delay is 480 ms (Mistral's recommended balance of latency and accuracy)."
+        }
+        if mistralRealtimeEnabled {
+            return "Mode: Batch — Voxtral Realtime is on, but \"\(realtimeModelName)\" is not a voxtral-mini-transcribe-realtime-* model, so dictation uses batch \(modelName) with no live preview."
+        }
+        return "Mode: Batch — \(modelName) via the transcriptions endpoint, exactly as before; no live preview. Turn on Voxtral Realtime to stream live with \(MistralRealtimeSTTEngine.defaultRealtimeModel) instead."
     }
 
     /// Refreshes Whistle model status by verifying the on-disk file's hash —
@@ -114,14 +154,18 @@ public final class SettingsViewModel: ObservableObject {
         UserDefaults.standard.set(baseURL, forKey: "stt_base_url")
         UserDefaults.standard.set(apiKey, forKey: "stt_api_key")
         UserDefaults.standard.set(modelName, forKey: "stt_model")
+        UserDefaults.standard.set(mistralRealtimeEnabled, forKey: DictationCoordinator.mistralRealtimeEnabledDefaultsKey)
+        UserDefaults.standard.set(mistralRealtimeModel, forKey: DictationCoordinator.mistralRealtimeModelDefaultsKey)
         UserDefaults.standard.set(modelVariant, forKey: "whisperkit_model_variant")
         UserDefaults.standard.set(cacheDirectory, forKey: "whisperkit_cache_directory")
         UserDefaults.standard.set(geminiApiKey, forKey: "gemini_api_key")
         UserDefaults.standard.set(geminiModel, forKey: "gemini_model")
+        UserDefaults.standard.set(geminiLiveModel, forKey: DictationCoordinator.geminiLiveModelDefaultsKey)
         UserDefaults.standard.set(deepgramApiKey, forKey: "deepgram_api_key")
         UserDefaults.standard.set(deepgramModel, forKey: "deepgram_model")
         UserDefaults.standard.set(cloudflareAccountID, forKey: "cloudflare_account_id")
         UserDefaults.standard.set(cloudflareApiToken, forKey: "cloudflare_api_token")
+        UserDefaults.standard.set(cloudflareLiveModel, forKey: DictationCoordinator.cloudflareLiveModelDefaultsKey)
         UserDefaults.standard.set(assemblyaiApiKey, forKey: "assemblyai_api_key")
         UserDefaults.standard.set(assemblyaiModel, forKey: "assemblyai_model")
         UserDefaults.standard.set(speechmaticsApiKey, forKey: "speechmatics_api_key")
@@ -132,7 +176,10 @@ public final class SettingsViewModel: ObservableObject {
         UserDefaults.standard.set(elevenlabsModel, forKey: "elevenlabs_model")
         UserDefaults.standard.set(whistleLanguage, forKey: "whistle_language")
         UserDefaults.standard.set(whistleKeywords, forKey: "whistle_keywords")
-        UserDefaults.standard.set(whistleLiveInsertion, forKey: DictationCoordinator.liveInsertionEnabledDefaultsKey)
+        UserDefaults.standard.set(liveInsertionEnabled, forKey: DictationCoordinator.liveInsertionEnabledDefaultsKey)
+        // Complete the #54 migration: the generalized key now carries the
+        // choice, so the Whistle-era key is no longer consulted.
+        UserDefaults.standard.removeObject(forKey: DictationCoordinator.legacyWhistleLiveInsertionEnabledDefaultsKey)
         pttTrigger.save()
         triggerMode.save()
         onSettingsChanged?()
@@ -233,7 +280,30 @@ public struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: viewModel.modelName) { viewModel.save() }
 
+                    if viewModel.isMistralBaseURL {
+                        Toggle("Use Voxtral Realtime (live preview)", isOn: $viewModel.mistralRealtimeEnabled)
+                            .onChange(of: viewModel.mistralRealtimeEnabled) { viewModel.save() }
+
+                        if viewModel.mistralRealtimeEnabled {
+                            TextField("Realtime Model Name:", text: $viewModel.mistralRealtimeModel)
+                                .textFieldStyle(.roundedBorder)
+                                .onChange(of: viewModel.mistralRealtimeModel) { viewModel.save() }
+                        }
+
+                        Text(viewModel.mistralRealtimeModeText)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
+
                     Text("Supports Groq, OpenAI, Ollama, and self-hosted vLLM endpoints.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Text("Live preview/insertion is available only with OpenAI's own endpoint (https://api.openai.com/v1) and a realtime transcription model (gpt-live-transcribe, gpt-transcribe, gpt-4o-transcribe, or gpt-4o-mini-transcribe). Every other OpenAI-compatible endpoint (Groq, Fireworks, Together, Mistral, self-hosted) — and OpenAI with a batch model such as whisper-1 — is batch-only; dictation works exactly as before. There is no live toggle to enable for those: the live-insertion toggle below appears only when the configuration above qualifies.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Text("With a qualifying OpenAI configuration, live streaming sends your audio to OpenAI over a WebSocket (audio leaves the device) and is billed per realtime audio session, separately from batch transcription. Turn detection is off: transcript deltas preview as unconfirmed text while you speak, and on release the audio buffer is committed and OpenAI's completed transcript is the authoritative inserted text (in preview mode the pasted text still comes from the batch transcription for the same provider).")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .gemini {
@@ -241,11 +311,15 @@ public struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: viewModel.geminiApiKey) { viewModel.save() }
 
-                    TextField("Model Name:", text: $viewModel.geminiModel)
+                    TextField("Batch Model Name:", text: $viewModel.geminiModel)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: viewModel.geminiModel) { viewModel.save() }
 
-                    Text("Cloud transcription via Gemini Developer API free tier (rate-limited daily requests). Audio leaves the device, unlike Local mode.")
+                    TextField("Live Model Name:", text: $viewModel.geminiLiveModel)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: viewModel.geminiLiveModel) { viewModel.save() }
+
+                    Text("Cloud transcription via Gemini Developer API free tier (rate-limited daily requests). Audio leaves the device, unlike Local mode. Live preview/insertion uses the separate Gemini Live API with its own model (default gemini-transcribe-live-1, recorded above — changing it never changes your batch model): audio streams to Google for the whole dictation and is billed per realtime session, manual voice activity follows your trigger (activity starts on press, ends on release), and there is no speaker diarization in live sessions. In preview mode the pasted text on release still comes from the batch model above. Google lists Indonesian (id-ID) among the supported live languages; Kanso has not yet verified it with a live key during manual dogfooding, so treat Indonesian live quality as unverified for now.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .deepgram {
@@ -269,7 +343,15 @@ public struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: viewModel.cloudflareApiToken) { viewModel.save() }
 
-                    Text("Cloud transcription via Cloudflare Workers AI (~$0.0005/min + daily free Neurons). Audio leaves the device, unlike Local mode.")
+                    TextField("Live Model (Deepgram via Cloudflare):", text: $viewModel.cloudflareLiveModel)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: viewModel.cloudflareLiveModel) { viewModel.save() }
+
+                    Text("Cloud transcription via Cloudflare Workers AI (~$0.0005/min + daily free Neurons). Audio leaves the device, unlike Local mode. Live preview streams Deepgram Nova-3 (@cf/deepgram/nova-3) over Cloudflare's realtime WebSocket route using the Account ID/API Token above — audio leaves the device through Cloudflare's route and is billed per websocket audio minute (~$0.0092/min after the free Neurons pool), separately from batch Whisper pricing. Only nova-3 is supported for live today; another value fails the live session and falls back to the Whisper batch transcription.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Text("Preview vs. paste (decided behaviour): the live preview shows Deepgram Nova-3 text, but on release in preview mode the pasted text comes from Cloudflare Whisper batch (@cf/openai/whisper-large-v3-turbo), so the final wording can differ from what you saw in the preview — the Whisper paste is authoritative. To paste the Deepgram finals directly as you speak instead (no batch paste), enable \"Insert text live into the target app\" below — it is the one global live-insertion toggle for every live-capable provider, shown here whenever the selected provider can stream live.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .assemblyai {
@@ -284,6 +366,14 @@ public struct SettingsView: View {
                     Text("Cloud transcription via AssemblyAI $50 credit (no card). Audio leaves the device, unlike Local mode.")
                         .font(.caption)
                         .foregroundColor(.secondary)
+
+                    Text("Live preview/insertion: while recording, audio also streams to AssemblyAI's v3 streaming endpoint (with the generalized live-insertion toggle on, finished turns paste live; off, the batch transcript pastes on release). The model above stays the batch model — live streaming uses a mapped streaming model (universal-2 → assemblyai-stt-3-7-realtime). Streaming is billed per session duration (how long the connection stays open, not just audio sent), so sessions end when you release the trigger.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Text("Streaming language limitation: AssemblyAI's streaming languages are narrower than its batch set — Indonesian is not supported for streaming (other batch-only languages aren't either). Live preview/insertion therefore only works well for supported streaming languages; batch transcription on release (preview mode) still covers Indonesian and the other batch languages.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .speechmatics {
                     SecureField("API Key (Speechmatics):", text: $viewModel.speechmaticsApiKey)
                         .textFieldStyle(.roundedBorder)
@@ -293,7 +383,7 @@ public struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: viewModel.speechmaticsModel) { viewModel.save() }
 
-                    Text("Cloud transcription via Speechmatics $100 grant. Audio leaves the device, unlike Local mode.")
+                    Text("Cloud transcription via Speechmatics $100 grant. Audio leaves the device, unlike Local mode. Live preview/insertion streams audio to Speechmatics over WebSocket while you speak, so streaming usage (billed per streamed minute, under your plan's session limits) applies in addition to batch; with live insertion off, the pasted text still comes from the batch job on release.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .revai {
@@ -305,7 +395,7 @@ public struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: viewModel.revaiModel) { viewModel.save() }
 
-                    Text("Cloud transcription via Rev.ai 5 free hours. Audio leaves the device, unlike Local mode.")
+                    Text("Cloud transcription via Rev.ai 5 free hours. Audio leaves the device, unlike Local mode. Live streaming (preview + opt-in live insertion) also sends audio to Rev.ai as you speak and is billed per stream (15-second minimum; max 10 concurrent streams). Streaming language follows batch: the configured code if set, otherwise Rev.ai's English default — streaming has no auto-detection.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .elevenlabs {
@@ -318,6 +408,14 @@ public struct SettingsView: View {
                         .onChange(of: viewModel.elevenlabsModel) { viewModel.save() }
 
                     Text("Cloud transcription via ElevenLabs Scribe (~12 min/mo free). Audio leaves the device, unlike Local mode.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Text("Live preview/insertion: live mode uses the Scribe realtime model scribe_v2_realtime (mapped from the batch model above; scribe_v3_live passes through if entered) with VAD commits — segments commit when you pause. Each live session first creates a single-use session token via REST (one extra round-trip before recording starts streaming), then streams audio to ElevenLabs billed per streamed minute. In preview mode the text pasted on release still comes from the batch Scribe transcription above, so final wording can differ slightly from the live preview.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Text("Live limitations vs batch: live sessions send no prompt/keywords (no vocabulary biasing), request no diarization in either mode, and follow the batch language rule (auto-detection unless a language is configured, which passes through as language_code). Only committed segments are ever inserted live; partials show in the HUD only.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .whistle {
@@ -333,13 +431,6 @@ public struct SettingsView: View {
                         .disabled(viewModel.whistleIsDownloading || viewModel.whistleModelStatus == .ready)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-
-                    Toggle("Insert text live into the target app", isOn: $viewModel.whistleLiveInsertion)
-                        .onChange(of: viewModel.whistleLiveInsertion) { viewModel.save() }
-
-                    Text("Words appear in the frontmost app as you speak. Only confirmed words are inserted — the unconfirmed tail waits. Each chunk pastes as its own undo unit. If you switch apps mid-dictation, insertion pauses for the rest of that dictation — returning to the original app does not resume or dump the backlog; the full text is saved to history instead. Apps or fields that reject synthetic paste — including password fields — are not supported.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
 
                     TextField("Language Override (blank = auto-detect):", text: $viewModel.whistleLanguage)
                         .textFieldStyle(.roundedBorder)
@@ -370,6 +461,14 @@ public struct SettingsView: View {
                         .onChange(of: viewModel.cacheDirectory) { viewModel.save() }
 
                     Text("Runs 100% locally on-device using WhisperKit and Apple Neural Engine.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                if viewModel.isLiveInsertionAvailable {
+                    Toggle("Insert text live into the target app", isOn: $viewModel.liveInsertionEnabled)
+                        .onChange(of: viewModel.liveInsertionEnabled) { viewModel.save() }
+
+                    Text("Words appear in the frontmost app as you speak. Only confirmed (final) words are inserted — the unconfirmed tail waits, so inserted text never needs editing. Each chunk pastes as its own undo unit, and later chunks land at the current cursor if you move it mid-dictation. If you switch apps mid-dictation, insertion pauses for the rest of that dictation — returning to the original app does not resume or dump the backlog; the full text is saved to history instead. Secure fields (such as password fields) and apps that reject synthetic paste are not supported.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
