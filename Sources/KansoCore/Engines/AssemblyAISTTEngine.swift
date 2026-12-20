@@ -1,9 +1,55 @@
 import Foundation
 
-/// Configuration for the AssemblyAI async-polling Remote STT Engine.
+/// Configuration for the AssemblyAI Remote STT Engine (async batch
+/// polling, plus v3 streaming live sessions — see the
+/// `LiveStreamingEngine` extension below).
 public struct AssemblyAISTTConfig: Sendable, Equatable {
     public static let defaultModel = "universal-2"
     public static let baseURL = URL(string: "https://api.assemblyai.com")!
+
+    /// Decided streaming speech model for the default batch model
+    /// (#55): AssemblyAI's notetaker/dictation streaming model
+    /// (`speech_model` on `wss://streaming.assemblyai.com/v3/ws`).
+    public static let defaultStreamingModel = "assemblyai-stt-3-7-realtime"
+
+    /// Recorded batch → streaming model mapping (#55). The Settings
+    /// model field holds a *batch* model name, which must never be sent
+    /// to the streaming endpoint silently: live sessions resolve the
+    /// stored name through this table (keys normalized by trimming and
+    /// lowercasing) and refuse to connect for names with no entry.
+    /// Already-streaming names map to themselves; retired streaming
+    /// names map to their current replacement.
+    public static let streamingModelMapping: [String: String] = [
+        "universal-2": "assemblyai-stt-3-7-realtime",
+        "universal": "assemblyai-stt-3-7-realtime",
+        "assemblyai-stt-3-7": "assemblyai-stt-3-7-realtime",
+        "universal-3-pro": "assemblyai-stt-3-7-realtime-agent",
+        "universal-3-5-pro": "assemblyai-stt-3-7-realtime-agent",
+        "assemblyai-stt-3-7-realtime": "assemblyai-stt-3-7-realtime",
+        "assemblyai-stt-3-7-realtime-agent": "assemblyai-stt-3-7-realtime-agent",
+        "universal-3-6-pro": "universal-3-6-pro",
+        "universal-streaming-multilingual": "assemblyai-stt-3-7-realtime",
+        "universal-streaming-english": "assemblyai-stt-3-7-realtime",
+    ]
+
+    /// Resolves a stored batch model name to its streaming speech model
+    /// via `streamingModelMapping`. Blank names fall back to
+    /// `defaultModel` (migration-safe for configs predating the field).
+    /// Names with no recorded mapping throw `httpError(400)` before any
+    /// connection attempt, so the coordinator's live-error path keeps
+    /// the batch transcription available as preview-mode fallback.
+    public static func streamingModel(forBatchModel model: String) throws -> String {
+        let normalized = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let key = normalized.isEmpty ? defaultModel : normalized
+        guard let mapped = streamingModelMapping[key] else {
+            let supported = streamingModelMapping.keys.sorted().joined(separator: ", ")
+            throw STTError.httpError(
+                statusCode: 400,
+                message: "Unsupported AssemblyAI model '\(model)' for live streaming. The Settings model is a batch model and has no recorded streaming equivalent; live streaming supports: \(supported). Batch transcription remains available."
+            )
+        }
+        return mapped
+    }
 
     public let apiKey: String?
     public let model: String
@@ -28,7 +74,11 @@ public struct AssemblyAISTTConfig: Sendable, Equatable {
 
 /// Remote STT engine backed by AssemblyAI async transcription
 /// (`POST /v1/upload` bytes, `POST /v1/transcript`, poll `GET /v1/transcript/{id}`).
-/// Batch polling only — no realtime WebSocket in v1.
+/// Also conforms to `LiveStreamingEngine` (#55): live sessions stream
+/// v3 `Turn` results to the HUD while recording (and, with the
+/// generalized live-insertion preference on, insert end-of-turn Turns
+/// into the target app); with that preference off the unchanged batch
+/// path produces the pasted text on release.
 public final class AssemblyAISTTEngine: SpeechToTextEngine, @unchecked Sendable {
     public let identifier: String
     public let displayName: String
@@ -36,12 +86,20 @@ public final class AssemblyAISTTEngine: SpeechToTextEngine, @unchecked Sendable 
     public let config: AssemblyAISTTConfig
 
     private let session: URLSession
+    private let transportFactory: any WebSocketTransportFactory
 
-    public init(config: AssemblyAISTTConfig, session: URLSession = .shared) {
+    public static let baseLiveURL = URL(string: "wss://streaming.assemblyai.com/v3/ws")!
+
+    public init(
+        config: AssemblyAISTTConfig,
+        session: URLSession = .shared,
+        transportFactory: any WebSocketTransportFactory = URLSessionWebSocketTransportFactory()
+    ) {
         self.config = config
         self.identifier = "assemblyai.\(config.model)"
         self.displayName = "AssemblyAI (\(config.model))"
         self.session = session
+        self.transportFactory = transportFactory
     }
 
     private var trimmedKey: String? {
@@ -202,5 +260,117 @@ public final class AssemblyAISTTEngine: SpeechToTextEngine, @unchecked Sendable 
             default: return nil
             }
         } catch let err as STTError { throw err } catch { throw STTError.decodingError(error.localizedDescription) }
+    }
+}
+
+/// Live streaming (#55): the same engine streams AssemblyAI v3
+/// `Turn` results over a WebSocket while recording. Whether committed
+/// Turns preview-only in the HUD or insert live into the target app is
+/// the coordinator's generalized live-insertion preference, not this
+/// engine's concern. Audio is the recorder's PCM16 in frames of at
+/// most one second, sent as captured (the coordinator consumes the
+/// recorder chunk stream in real time); the bridge buffers pre-open
+/// audio in order and paces nothing itself. Streaming is billed per
+/// session duration and its language set is narrower than batch
+/// (Indonesian is not a streaming language) — surfaced in Settings
+/// and the README; batch remains the preview-mode paste and the
+/// failure fallback.
+extension AssemblyAISTTEngine: LiveStreamingEngine {
+    /// AssemblyAI's graceful end-of-session signal:
+    /// `{"type":"Terminate"}`. The server flushes in-flight Turns,
+    /// sends a final `Termination`, then closes the socket.
+    public static let terminateMessage = "{\"type\":\"Terminate\"}"
+
+    public func makeLiveStreamSession(language: String?) async throws -> any LiveStreamSession {
+        let request = try buildLiveRequest(language: language)
+        let transport = try transportFactory.makeTransport(request: request)
+        let config = PushEventLiveSessionConfig(
+            frameSizeSamples: 16_000,
+            parseEvent: Self.parseLiveEvent,
+            audioMessages: { [.data($0)] },
+            closeMessages: { [.string(Self.terminateMessage)] }
+        )
+        return PushEventLiveSession(transport: transport, config: config)
+    }
+
+    /// Builds the v3 streaming upgrade request
+    /// (`wss://streaming.assemblyai.com/v3/ws`): raw-key `Authorization`
+    /// (no Bearer prefix, exactly like batch), 16 kHz PCM, and the
+    /// streaming speech model resolved from the stored batch model by
+    /// the recorded mapping in `AssemblyAISTTConfig`. A missing key
+    /// throws the same 401 as batch, and an unmapped batch model throws
+    /// 400 — both before connecting, so the coordinator's live-error
+    /// path preserves the batch fallback. No language parameter is sent
+    /// (`language_code` is not a streaming parameter; the model detects
+    /// among its supported streaming languages), so this ignores
+    /// `language` deliberately.
+    public func buildLiveRequest(language: String?) throws -> URLRequest {
+        guard let key = trimmedKey else {
+            throw STTError.httpError(statusCode: 401, message: "Missing AssemblyAI API key. Paste one from the AssemblyAI dashboard in Settings.")
+        }
+        let streamingModel = try AssemblyAISTTConfig.streamingModel(forBatchModel: config.model)
+        var components = URLComponents(url: Self.baseLiveURL, resolvingAgainstBaseURL: false)!
+        components.queryItems = [
+            URLQueryItem(name: "speech_model", value: streamingModel),
+            URLQueryItem(name: "sample_rate", value: "16000"),
+            URLQueryItem(name: "encoding", value: "pcm_s16le"),
+        ]
+        var request = URLRequest(url: components.url!)
+        request.timeoutInterval = config.timeoutInterval
+        request.setValue(key, forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    /// Parses one pushed AssemblyAI message into the bridge's event
+    /// model: a `Turn` with `end_of_turn` false replaces pending
+    /// (partial) and is never committed; a `Turn` with `end_of_turn`
+    /// true commits verbatim as one delta. Empty Turns are ignored in
+    /// both modes. Both the current `type` discriminator and the older
+    /// v3 `message_type` dialect are accepted. `Begin`/`SessionBegins`,
+    /// `SpeechStarted`, `Termination`, heartbeat, and unknown messages
+    /// are ignored; `Error` messages throw a stream error and malformed
+    /// JSON throws `decodingError`.
+    public static func parseLiveEvent(_ message: WebSocketMessage) throws -> PushTranscriptEvent {
+        let data: Data
+        switch message {
+        case .string(let text):
+            data = Data(text.utf8)
+        case .data(let bytes):
+            data = bytes
+        }
+        struct LiveMessage: Decodable {
+            let type: String?
+            let message_type: String?
+            let transcript: String?
+            let end_of_turn: Bool?
+            let language_code: String?
+            let error: String?
+            let error_code: Int?
+            let code: String?
+            let message: String?
+        }
+        let decoded: LiveMessage
+        do {
+            decoded = try JSONDecoder().decode(LiveMessage.self, from: data)
+        } catch {
+            throw STTError.decodingError("Malformed AssemblyAI live event: \(error.localizedDescription)")
+        }
+        switch decoded.type ?? decoded.message_type {
+        case "Turn":
+            let text = (decoded.transcript ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return .ignored }
+            if decoded.end_of_turn == true {
+                return .final(text, language: decoded.language_code)
+            }
+            return .interim(text, language: decoded.language_code)
+        case "Error", "error":
+            let detail = decoded.error ?? decoded.message ?? "unknown stream error"
+            let codeText = decoded.error_code.map { " (code \($0))" }
+                ?? decoded.code.map { " (code \($0))" }
+                ?? ""
+            throw STTError.networkError("AssemblyAI live stream error\(codeText): \(detail)")
+        default:
+            return .ignored
+        }
     }
 }
