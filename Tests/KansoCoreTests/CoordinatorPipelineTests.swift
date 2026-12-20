@@ -308,6 +308,8 @@ func runCoordinatorPipelineTests() async {
     print("✔ DictationCoordinator live insertion stream-error partial history verified")
     await testLiveInsertionMicroTapInsertsNothing()
     print("✔ DictationCoordinator live insertion micro-tap verified")
+    await testDeepgramShapedLiveInsertionReconstructsExactly()
+    print("✔ DictationCoordinator Deepgram-shaped live insertion reconstructs exactly verified")
     await testRecordingDurationCapStopsSessionWithWarning()
     print("✔ DictationCoordinator recording duration cap and warning verified")
     await testSetEngineSameIdentifierKeepsLiveSession()
@@ -575,6 +577,78 @@ private func testLiveInsertionMicroTapInsertsNothing() async {
         "Micro-tap session cleanup must restore the clipboard, got '\(pasteboard.string(forType: .string) ?? "nil")'"
     )
     assert(engine.batchCallCount == 0)
+}
+
+/// #54: Deepgram-shaped steps through the same insertion path Whistle
+/// uses. Interims arrive mid-word ("Turn off the li", "lights pleas")
+/// and must never be inserted; finals land as staged suffixes whose
+/// concatenation plus the stop-flush suffix reconstructs the committed
+/// transcript exactly — no missing or duplicated boundary text. The
+/// expected transcript is an independent literal, not derived by
+/// re-running the joining rule under test.
+@MainActor
+private func testDeepgramShapedLiveInsertionReconstructsExactly() async {
+    let pasteboard = NSPasteboard.withUniqueName()
+    pasteboard.clearContents()
+    pasteboard.setString("ORIGINAL", forType: .string)
+    let frontmost = LockedBox<pid_t?>(100)
+    let recorder = PipelineMockChunkRecorder(stubbedDuration: 4.0)
+    let engine = scriptedLiveEngine()
+    engine.scriptedSteps = [
+        // Interim only, cut mid-word: nothing may be inserted yet.
+        LiveStreamStep(committedDelta: "", pendingText: "Turn off the li", language: "en"),
+        // First final; the next segment's interim is again mid-word.
+        LiveStreamStep(committedDelta: "Turn off the", pendingText: "lights pleas", language: "en"),
+        LiveStreamStep(committedDelta: "lights please.", pendingText: "", language: "en"),
+    ]
+    // Flush-only final (arrives via stop()), carrying its leading space.
+    engine.finalStep = LiveStreamStep(committedDelta: " Thank you.", pendingText: "", language: "en")
+    engine.batchResultText = "batch must not be used"
+    let (coordinator, historyStore, cleanup) = makeInsertionCoordinator(
+        recorder: recorder, engine: engine, pasteboard: pasteboard, frontmost: frontmost
+    )
+    defer { cleanup() }
+
+    coordinator.startDictation()
+
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.livePendingText == "Turn off the li" }
+    assert(coordinator.liveInsertedText.isEmpty, "Mid-word interim must never be inserted")
+    assert(pasteboard.string(forType: .string) == "ORIGINAL", "Clipboard untouched until first final")
+
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.liveInsertedText == "Turn off the" }
+    let stagedFirst = pasteboard.string(forType: .string)
+    assert(stagedFirst == "Turn off the", "First final must stage verbatim, got '\(stagedFirst ?? "nil")'")
+
+    recorder.pushChunk([0.1])
+    await pollUntil { coordinator.liveInsertedText == "Turn off the lights please." }
+    let stagedSecond = pasteboard.string(forType: .string)
+    assert(
+        stagedSecond == " lights please.",
+        "Second final must stage only its suffix (single joining space), got '\(stagedSecond ?? "nil")'"
+    )
+
+    coordinator.stopDictation()
+    await pollUntil { coordinator.state == .idle }
+    assert(coordinator.state == .idle, "Deepgram-shaped insertion should finish at .idle, got \(coordinator.state)")
+
+    // Boundary exactness: staged suffixes + release flush == committed.
+    let expectedText = "Turn off the lights please. Thank you."
+    assert((stagedFirst ?? "") + (stagedSecond ?? "") == "Turn off the lights please.")
+    assert(
+        coordinator.lastTranscribedText == expectedText,
+        "Inserted deltas plus flush must reconstruct exactly, got '\(coordinator.lastTranscribedText)'"
+    )
+    assert(historyStore.records.count == 1, "Exactly one history record expected")
+    assert(historyStore.records.first?.text == expectedText, "History must hold the reconstructed transcript")
+    assert(historyStore.records.first?.isIncomplete == false, "Complete insertion must not be flagged incomplete")
+    assert(engine.batchCallCount == 0, "Live insertion must never fall back to batch paste")
+    assert(engine.sessions.first?.stopCount == 1, "Stream session must be stopped exactly once")
+    assert(
+        pasteboard.string(forType: .string) == "ORIGINAL",
+        "Clipboard must be restored exactly once at finish, got '\(pasteboard.string(forType: .string) ?? "nil")'"
+    )
 }
 
 private final class PipelineMockChunkRecorder: ChunkedAudioRecordingService, @unchecked Sendable {

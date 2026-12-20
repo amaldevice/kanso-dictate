@@ -35,7 +35,7 @@ Commercial tools like Wispr Flow and Superwhisper wrap 120MB+ Electron container
 - **Remote Cloud Turbo Engine (OpenAI-Compatible + Free-Tier Engines)**:
   - Universal REST client supporting any endpoint implementing `/v1/audio/transcriptions` (Groq, OpenAI, Cloudflare, Ollama, self-hosted vLLM/LocalAI).
   - One-click presets for cheap drop-ins: Mistral Voxtral (`voxtral-mini-latest`), Fireworks AI (Whisper turbo), Together AI (Whisper Large v3).
-  - First-class free-tier engines with isolated credentials: Google Gemini Developer API (free RPD, no card), Deepgram ($200 credit), Cloudflare Workers AI (daily free pool), AssemblyAI ($50), Speechmatics ($100 grant), Rev.ai (5 hrs), ElevenLabs Scribe.
+  - First-class free-tier engines with isolated credentials: Google Gemini Developer API (free RPD, no card), Deepgram ($200 credit; live preview, plus the same opt-in live insertion as Whistle), Cloudflare Workers AI (daily free pool), AssemblyAI ($50), Speechmatics ($100 grant), Rev.ai (5 hrs), ElevenLabs Scribe.
   - Groq `whisper-large-v3-turbo` achieves sub-250ms round-trip transcription.
   - Multipart/form-data streaming constructed in memory with custom vocabulary prompt biasing and automatic endpoint URL normalization.
 - **Dynamic Hot-Swapping**: Switch between Local CoreML and Remote Cloud modes on the fly from the Settings window without restarting the application.

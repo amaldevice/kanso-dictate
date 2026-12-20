@@ -13,9 +13,32 @@ public enum DictationState: Sendable, Equatable {
 /// Central coordinator driving audio recording, transcription, text injection, and persistence.
 @MainActor
 public final class DictationCoordinator: ObservableObject {
-    /// UserDefaults key for the opt-in Whistle live-insertion setting.
-    /// Only takes effect with a `LiveStreamingEngine` provider (Whistle today).
-    public static let liveInsertionEnabledDefaultsKey = "whistle_live_insertion_enabled"
+    /// UserDefaults key for the opt-in live-insertion setting. Generalized
+    /// in #54: it applies to whichever provider conforms to
+    /// `LiveStreamingEngine` (Whistle and Deepgram today), never to a
+    /// hardcoded provider. Default off.
+    public static let liveInsertionEnabledDefaultsKey = "live_insertion_enabled"
+    /// Whistle-era key (`whistle_live_insertion_enabled`), read only as a
+    /// migration fallback by `resolvedLiveInsertionEnabled(defaults:)`.
+    public static let legacyWhistleLiveInsertionEnabledDefaultsKey = "whistle_live_insertion_enabled"
+
+    /// Resolves the live-insertion preference: the generalized key wins
+    /// when present, otherwise the legacy Whistle-era value is preserved,
+    /// otherwise off. Pure read — Settings `save()` completes the
+    /// migration by writing the new key and removing the legacy one.
+    public nonisolated static func resolvedLiveInsertionEnabled(defaults: UserDefaults = .standard) -> Bool {
+        if defaults.object(forKey: liveInsertionEnabledDefaultsKey) != nil {
+            return defaults.bool(forKey: liveInsertionEnabledDefaultsKey)
+        }
+        return defaults.bool(forKey: legacyWhistleLiveInsertionEnabledDefaultsKey)
+    }
+
+    /// Whether live insertion can apply for `engine`: purely whether it
+    /// conforms to `LiveStreamingEngine` (the capability seam), so every
+    /// live-capable provider shares the one insertion path.
+    public nonisolated static func isLiveCapable(_ engine: any SpeechToTextEngine) -> Bool {
+        (engine as? any LiveStreamingEngine) != nil
+    }
     @Published public private(set) var state: DictationState = .idle {
         didSet {
             if case .error(let message) = state {
@@ -39,10 +62,17 @@ public final class DictationCoordinator: ObservableObject {
     /// front mid-dictation. The preview continues; nothing more is inserted.
     @Published public private(set) var liveInsertionPaused: Bool = false
 
-    /// Opt-in live insertion (Whistle provider only, default off). When on,
-    /// committed deltas paste into the target app during recording instead of
-    /// preview-only + batch paste on release. Driven by preferences.
+    /// Opt-in live insertion (default off), for whichever provider is
+    /// live-capable. When on, committed deltas paste into the target app
+    /// during recording instead of preview-only + batch paste on release.
+    /// Driven by preferences; see `resolvedLiveInsertionEnabled(defaults:)`.
     public var liveInsertionEnabled: Bool = false
+
+    /// Whether live insertion is available for the active engine — it
+    /// conforms to `LiveStreamingEngine` (Whistle and Deepgram today).
+    public var isLiveInsertionAvailable: Bool {
+        Self.isLiveCapable(activeEngine)
+    }
 
     /// Maximum recording length before the session is force-stopped
     /// (5 minutes default). A near-limit warning publishes shortly before.
@@ -86,9 +116,7 @@ public final class DictationCoordinator: ObservableObject {
         self.injector = injector
         self.historyStore = historyStore
         self.activeEngine = Self.makeEngineFromPreferences()
-        self.liveInsertionEnabled = UserDefaults.standard.bool(
-            forKey: Self.liveInsertionEnabledDefaultsKey
-        )
+        self.liveInsertionEnabled = Self.resolvedLiveInsertionEnabled()
     }
 
     public init(
@@ -101,9 +129,7 @@ public final class DictationCoordinator: ObservableObject {
         self.injector = injector
         self.historyStore = historyStore
         self.activeEngine = activeEngine
-        self.liveInsertionEnabled = UserDefaults.standard.bool(
-            forKey: Self.liveInsertionEnabledDefaultsKey
-        )
+        self.liveInsertionEnabled = Self.resolvedLiveInsertionEnabled()
     }
 
     /// Sets or switches the active speech-to-text engine dynamically.
@@ -149,6 +175,19 @@ public final class DictationCoordinator: ObservableObject {
     nonisolated public static func makeEngineFromPreferences(defaults: UserDefaults = .standard) -> any SpeechToTextEngine {
         let rawMode = defaults.string(forKey: "stt_provider_mode") ?? STTProviderMode.remote.rawValue
         let mode = STTProviderMode(rawValue: rawMode) ?? .remote
+        return makeEngine(mode: mode, defaults: defaults)
+    }
+
+    /// Whether the engine the factory builds for `mode` conforms to
+    /// `LiveStreamingEngine` — the capability question Settings asks to
+    /// decide live-insertion availability without a provider allowlist.
+    /// Conditional future providers extend this by making their factory
+    /// engine conform only when configured for streaming.
+    nonisolated public static func isLiveCapable(providerMode: STTProviderMode, defaults: UserDefaults = .standard) -> Bool {
+        isLiveCapable(makeEngine(mode: providerMode, defaults: defaults))
+    }
+
+    nonisolated private static func makeEngine(mode: STTProviderMode, defaults: UserDefaults) -> any SpeechToTextEngine {
         switch mode {
         case .local:
             let variant = defaults.string(forKey: "whisperkit_model_variant") ?? "openai_whisper-base"
@@ -247,7 +286,7 @@ public final class DictationCoordinator: ObservableObject {
 
     /// Configures the active engine based on preferences in `UserDefaults`.
     public func configureEngineFromPreferences(defaults: UserDefaults = .standard) {
-        liveInsertionEnabled = defaults.bool(forKey: Self.liveInsertionEnabledDefaultsKey)
+        liveInsertionEnabled = Self.resolvedLiveInsertionEnabled(defaults: defaults)
         setEngine(Self.makeEngineFromPreferences(defaults: defaults))
     }
 
@@ -384,6 +423,9 @@ public final class DictationCoordinator: ObservableObject {
             do {
                 let started = try await engine.makeLiveStreamSession(language: nil)
                 session = started
+                // Capability-gated upstream: this loop only runs when the
+                // active engine conforms to `LiveStreamingEngine`, so the
+                // generalized toggle needs no provider check here (#54).
                 if self.liveInsertionEnabled {
                     let injectorSession = self.injector.beginLiveSession()
                     insertionSession = injectorSession

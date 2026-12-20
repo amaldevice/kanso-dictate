@@ -27,7 +27,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var elevenlabsModel: String
     @Published public var whistleLanguage: String
     @Published public var whistleKeywords: String
-    @Published public var whistleLiveInsertion: Bool
+    @Published public var liveInsertionEnabled: Bool
     @Published public var pttTrigger: PTTTriggerKey
     @Published public var triggerMode: PTTTriggerMode
     public let permissionCoordinator: PermissionPollingCoordinator
@@ -65,9 +65,7 @@ public final class SettingsViewModel: ObservableObject {
         self.elevenlabsModel = UserDefaults.standard.string(forKey: "elevenlabs_model") ?? ElevenLabsSTTConfig.defaultModel
         self.whistleLanguage = UserDefaults.standard.string(forKey: "whistle_language") ?? ""
         self.whistleKeywords = UserDefaults.standard.string(forKey: "whistle_keywords") ?? ""
-        self.whistleLiveInsertion = UserDefaults.standard.bool(
-            forKey: DictationCoordinator.liveInsertionEnabledDefaultsKey
-        )
+        self.liveInsertionEnabled = DictationCoordinator.resolvedLiveInsertionEnabled()
     }
 
     @Published public var whistleModelStatusText: String = "Checking model…"
@@ -77,6 +75,15 @@ public final class SettingsViewModel: ObservableObject {
     public var whistleDownloadButtonTitle: String {
         if whistleIsDownloading { return "Downloading…" }
         return whistleModelStatus == .ready ? "Model Downloaded" : "Download Model Now"
+    }
+
+    /// Whether the selected provider can stream live (its factory-built
+    /// engine conforms to `LiveStreamingEngine`): Whistle and Deepgram
+    /// today. The generalized live-insertion toggle is shown exactly
+    /// then — availability derives from engine capability, not from a
+    /// provider list maintained in this view.
+    public var isLiveInsertionAvailable: Bool {
+        DictationCoordinator.isLiveCapable(providerMode: providerMode)
     }
 
     /// Refreshes Whistle model status by verifying the on-disk file's hash —
@@ -132,7 +139,10 @@ public final class SettingsViewModel: ObservableObject {
         UserDefaults.standard.set(elevenlabsModel, forKey: "elevenlabs_model")
         UserDefaults.standard.set(whistleLanguage, forKey: "whistle_language")
         UserDefaults.standard.set(whistleKeywords, forKey: "whistle_keywords")
-        UserDefaults.standard.set(whistleLiveInsertion, forKey: DictationCoordinator.liveInsertionEnabledDefaultsKey)
+        UserDefaults.standard.set(liveInsertionEnabled, forKey: DictationCoordinator.liveInsertionEnabledDefaultsKey)
+        // Complete the #54 migration: the generalized key now carries the
+        // choice, so the Whistle-era key is no longer consulted.
+        UserDefaults.standard.removeObject(forKey: DictationCoordinator.legacyWhistleLiveInsertionEnabledDefaultsKey)
         pttTrigger.save()
         triggerMode.save()
         onSettingsChanged?()
@@ -334,13 +344,6 @@ public struct SettingsView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Toggle("Insert text live into the target app", isOn: $viewModel.whistleLiveInsertion)
-                        .onChange(of: viewModel.whistleLiveInsertion) { viewModel.save() }
-
-                    Text("Words appear in the frontmost app as you speak. Only confirmed words are inserted — the unconfirmed tail waits. Each chunk pastes as its own undo unit. If you switch apps mid-dictation, insertion pauses for the rest of that dictation — returning to the original app does not resume or dump the backlog; the full text is saved to history instead. Apps or fields that reject synthetic paste — including password fields — are not supported.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-
                     TextField("Language Override (blank = auto-detect):", text: $viewModel.whistleLanguage)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: viewModel.whistleLanguage) { viewModel.save() }
@@ -370,6 +373,14 @@ public struct SettingsView: View {
                         .onChange(of: viewModel.cacheDirectory) { viewModel.save() }
 
                     Text("Runs 100% locally on-device using WhisperKit and Apple Neural Engine.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+                if viewModel.isLiveInsertionAvailable {
+                    Toggle("Insert text live into the target app", isOn: $viewModel.liveInsertionEnabled)
+                        .onChange(of: viewModel.liveInsertionEnabled) { viewModel.save() }
+
+                    Text("Words appear in the frontmost app as you speak. Only confirmed (final) words are inserted — the unconfirmed tail waits, so inserted text never needs editing. Each chunk pastes as its own undo unit, and later chunks land at the current cursor if you move it mid-dictation. If you switch apps mid-dictation, insertion pauses for the rest of that dictation — returning to the original app does not resume or dump the backlog; the full text is saved to history instead. Secure fields (such as password fields) and apps that reject synthetic paste are not supported.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
