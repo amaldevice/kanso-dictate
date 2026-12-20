@@ -410,6 +410,14 @@ public struct SettingsView: View {
                     Text("Cloud transcription via ElevenLabs Scribe (~12 min/mo free). Audio leaves the device, unlike Local mode.")
                         .font(.caption)
                         .foregroundColor(.secondary)
+
+                    Text("Live preview/insertion: live mode uses the Scribe realtime model scribe_v2_realtime (mapped from the batch model above; scribe_v3_live passes through if entered) with VAD commits — segments commit when you pause. Each live session first creates a single-use session token via REST (one extra round-trip before recording starts streaming), then streams audio to ElevenLabs billed per streamed minute. In preview mode the text pasted on release still comes from the batch Scribe transcription above, so final wording can differ slightly from the live preview.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Text("Live limitations vs batch: live sessions send no prompt/keywords (no vocabulary biasing), request no diarization in either mode, and follow the batch language rule (auto-detection unless a language is configured, which passes through as language_code). Only committed segments are ever inserted live; partials show in the HUD only.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .whistle {
                     VStack(alignment: .leading, spacing: 6) {
                         Text(viewModel.whistleModelStatusText)
