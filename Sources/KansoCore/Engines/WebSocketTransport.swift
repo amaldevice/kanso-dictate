@@ -94,7 +94,7 @@ public final class URLSessionWebSocketTransport: WebSocketTransport, @unchecked 
     }
 
     public func connect() async throws {
-        try await withCheckedContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             var immediateError: Error?
             var resumeNow = false
             lock.withLock {

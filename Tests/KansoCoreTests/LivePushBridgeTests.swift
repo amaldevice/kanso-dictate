@@ -105,7 +105,7 @@ private final class FakeWebSocketTransport: WebSocketTransport, @unchecked Senda
     var cancelCount: Int { box.value.cancelCount }
 
     func connect() async throws {
-        try await withCheckedContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             var immediateError: Error?
             var resumeNow = false
             box.withLock { state in
@@ -144,7 +144,7 @@ private final class FakeWebSocketTransport: WebSocketTransport, @unchecked Senda
     }
 
     func receive() async throws -> WebSocketMessage {
-        try await withCheckedContinuation { (continuation: CheckedContinuation<WebSocketMessage, Error>) in
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<WebSocketMessage, Error>) in
             var immediate: WebSocketMessage?
             var failure: Error?
             box.withLock { state in
