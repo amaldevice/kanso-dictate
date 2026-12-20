@@ -201,9 +201,12 @@ public final class DictationCoordinator: ObservableObject {
         case .cloudflare:
             let rawAccountID = defaults.string(forKey: "cloudflare_account_id")?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawToken = defaults.string(forKey: "cloudflare_api_token")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Absent/blank live-model key (existing users): migration-safe default.
+            let rawLiveModel = defaults.string(forKey: "cloudflare_live_model")?.trimmingCharacters(in: .whitespacesAndNewlines)
             let config = CloudflareSTTConfig(
                 accountID: (rawAccountID?.isEmpty == false) ? rawAccountID : nil,
-                apiToken: (rawToken?.isEmpty == false) ? rawToken : nil
+                apiToken: (rawToken?.isEmpty == false) ? rawToken : nil,
+                liveModel: CloudflareSTTConfig.normalizedLiveModel(rawLiveModel)
             )
             return CloudflareSTTEngine(config: config)
         case .assemblyai:
