@@ -724,7 +724,7 @@ private func pollUntil(_ condition: () -> Bool) async {
 @MainActor
 private func makeLiveTestCoordinator(
     recorder: PipelineMockChunkRecorder,
-    engine: ControllableLiveEngine
+    engine: SpeechToTextEngine
 ) -> (coordinator: DictationCoordinator, historyStore: HistoryStore, cleanup: () -> Void) {
     let (coordinator, historyStore, cleanup) = makeTestCoordinator(recorder: recorder, engine: engine)
     return (coordinator, historyStore, cleanup)
