@@ -322,7 +322,7 @@ public struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: viewModel.speechmaticsModel) { viewModel.save() }
 
-                    Text("Cloud transcription via Speechmatics $100 grant. Audio leaves the device, unlike Local mode.")
+                    Text("Cloud transcription via Speechmatics $100 grant. Audio leaves the device, unlike Local mode. Live preview/insertion streams audio to Speechmatics over WebSocket while you speak, so streaming usage (billed per streamed minute, under your plan's session limits) applies in addition to batch; with live insertion off, the pasted text still comes from the batch job on release.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .revai {

@@ -28,7 +28,11 @@ public struct SpeechmaticsSTTConfig: Sendable, Equatable {
 
 /// Remote STT engine backed by Speechmatics batch (`POST /v2/jobs` multipart,
 /// poll `GET /v2/jobs/{id}`, fetch `GET /v2/jobs/{id}/transcript`).
-/// Batch only — no realtime WebSocket in v1.
+/// Also conforms to `LiveStreamingEngine` (#56): live sessions stream
+/// Speechmatics realtime results to the HUD while recording (and, with
+/// the generalized live-insertion preference on, insert finals into the
+/// target app); with that preference off the unchanged batch path
+/// produces the pasted text on release.
 public final class SpeechmaticsSTTEngine: SpeechToTextEngine, @unchecked Sendable {
     public let identifier: String
     public let displayName: String
@@ -36,17 +40,27 @@ public final class SpeechmaticsSTTEngine: SpeechToTextEngine, @unchecked Sendabl
     public let config: SpeechmaticsSTTConfig
 
     private let session: URLSession
+    private let transportFactory: any WebSocketTransportFactory
 
-    public init(config: SpeechmaticsSTTConfig, session: URLSession = .shared) {
+    public init(
+        config: SpeechmaticsSTTConfig,
+        session: URLSession = .shared,
+        transportFactory: any WebSocketTransportFactory = URLSessionWebSocketTransportFactory()
+    ) {
         self.config = config
         self.identifier = "speechmatics.\(config.model)"
         self.displayName = "Speechmatics (\(config.model))"
         self.session = session
+        self.transportFactory = transportFactory
     }
 
     private var trimmedKey: String? {
         guard let key = config.apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else { return nil }
         return key
+    }
+
+    private var trimmedModel: String {
+        config.model.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// Splits a vocabulary prompt into additional-vocab entries (cap ~100).
@@ -198,5 +212,158 @@ public final class SpeechmaticsSTTEngine: SpeechToTextEngine, @unchecked Sendabl
             }
             return TranscriptionResult(text: raw.trimmingCharacters(in: .whitespacesAndNewlines), durationSeconds: fallbackDuration, engineIdentifier: identifier, timestamp: Date())
         } catch let err as STTError { throw err } catch { throw STTError.decodingError(error.localizedDescription) }
+    }
+}
+
+/// Live streaming (#56): the same engine streams Speechmatics realtime
+/// results over a WebSocket while recording. Whether finals preview
+/// only in the HUD or insert live into the target app is the
+/// coordinator's generalized live-insertion preference, not this
+/// engine's concern. The batch jobs path above is unchanged and stays
+/// the preview-mode paste/fallback.
+extension SpeechmaticsSTTEngine: LiveStreamingEngine {
+    /// Realtime WebSocket endpoint (Speechmatics routes each connection
+    /// to the nearest region).
+    public static let baseLiveURL = URL(string: "wss://global.rt.speechmatics.com/v2")!
+
+    /// Speechmatics' graceful end-of-audio signal: sent on release; the
+    /// server flushes remaining finals and answers `EndOfTranscript`,
+    /// which (`isTerminalLiveEvent`) completes the bridge drain.
+    public static let endOfStreamMessage = "{\"message\":\"EndOfStream\"}"
+
+    public func makeLiveStreamSession(language: String?) async throws -> any LiveStreamSession {
+        let request = try buildLiveRequest(language: language)
+        let startMessage = try buildStartRecognitionMessage(language: language)
+        let transport = try transportFactory.makeTransport(request: request)
+        let config = PushEventLiveSessionConfig(
+            frameSizeSamples: 16_000,
+            parseEvent: Self.parseLiveEvent,
+            audioMessages: { [.data($0)] },
+            onOpenMessages: { [.string(startMessage)] },
+            closeMessages: { [.string(Self.endOfStreamMessage)] },
+            isTerminalEvent: Self.isTerminalLiveEvent
+        )
+        return PushEventLiveSession(transport: transport, config: config)
+    }
+
+    /// Builds the realtime WebSocket upgrade request: Bearer auth with
+    /// the stored key, like batch. A missing key throws the same 401
+    /// as `buildCreateRequest`, and a blank model throws 400 — both
+    /// before connecting, so the coordinator's live-error path falls
+    /// back to batch and the batch path is unaffected.
+    public func buildLiveRequest(language: String?) throws -> URLRequest {
+        guard let key = trimmedKey else {
+            throw STTError.httpError(statusCode: 401, message: "Missing Speechmatics API key. Paste one from the Speechmatics portal in Settings.")
+        }
+        guard !trimmedModel.isEmpty else {
+            throw STTError.httpError(statusCode: 400, message: "Missing Speechmatics model. Set one in Settings (live streaming needs a model such as 'enhanced').")
+        }
+        var request = URLRequest(url: Self.baseLiveURL)
+        request.timeoutInterval = config.timeoutInterval
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        return request
+    }
+
+    /// Builds the `StartRecognition` configuration message sent once
+    /// the socket opens, before any binary audio: raw PCM s16le
+    /// 16 kHz audio format, and a transcription config built from the
+    /// existing settings exactly like batch (`operating_point` = the
+    /// configured model; `language` only when one is configured, so
+    /// detection is the default). `enable_partials` turns on the
+    /// `AddPartialTranscript` stream the live preview renders.
+    public func buildStartRecognitionMessage(language: String?) throws -> String {
+        guard !trimmedModel.isEmpty else {
+            throw STTError.httpError(statusCode: 400, message: "Missing Speechmatics model. Set one in Settings (live streaming needs a model such as 'enhanced').")
+        }
+        var transcription: [String: Any] = [
+            "operating_point": trimmedModel,
+            "enable_partials": true,
+        ]
+        if let language {
+            let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { transcription["language"] = trimmed }
+        }
+        let object: [String: Any] = [
+            "message": "StartRecognition",
+            "audio_format": [
+                "type": "raw",
+                "encoding": "pcm_s16le",
+                "sample_rate": 16_000,
+            ],
+            "transcription_config": transcription,
+        ]
+        let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    /// True only for the server's `EndOfTranscript` message: after
+    /// `EndOfStream` the server flushes any remaining finals, then
+    /// sends it, so the bridge drain completes then (the bounded
+    /// `stopTimeout` still bounds the wait if it never arrives).
+    /// Decoded properly (not substring-matched) so dictated text
+    /// mentioning EndOfTranscript can never end a drain early.
+    public static func isTerminalLiveEvent(_ message: WebSocketMessage) -> Bool {
+        struct Discriminator: Decodable { let message: String? }
+        let data: Data
+        switch message {
+        case .string(let text):
+            data = Data(text.utf8)
+        case .data(let bytes):
+            data = bytes
+        }
+        return (try? JSONDecoder().decode(Discriminator.self, from: data))?.message == "EndOfTranscript"
+    }
+
+    /// Parses one pushed Speechmatics message into the bridge's event
+    /// model. `AddPartialTranscript` carries the entire segment so far
+    /// (cumulative), so it replaces pending; `AddTranscript` is the
+    /// segment's final and appends to committed, never revised.
+    /// Acknowledgements (`RecognitionStarted`, `AudioAdded`), `Info` /
+    /// `Warning` messages, and unknown types are ignored — they never
+    /// surface as dictation errors. `Error` messages throw a stream
+    /// error through the standard live-error path; malformed JSON
+    /// throws a decoding error.
+    public static func parseLiveEvent(_ message: WebSocketMessage) throws -> PushTranscriptEvent {
+        let data: Data
+        switch message {
+        case .string(let text):
+            data = Data(text.utf8)
+        case .data(let bytes):
+            data = bytes
+        }
+        struct Metadata: Decodable {
+            let transcript: String?
+        }
+        struct LiveMessage: Decodable {
+            let message: String?
+            let metadata: Metadata?
+            let type: String?
+            let reason: String?
+            let error: String?
+            let error_message: String?
+        }
+        let decoded: LiveMessage
+        do {
+            decoded = try JSONDecoder().decode(LiveMessage.self, from: data)
+        } catch {
+            throw STTError.decodingError("Malformed Speechmatics live event: \(error.localizedDescription)")
+        }
+        switch decoded.message {
+        case "AddTranscript":
+            guard let transcript = decoded.metadata?.transcript else {
+                throw STTError.decodingError("Speechmatics live AddTranscript message missing metadata.transcript.")
+            }
+            return .final(transcript.trimmingCharacters(in: .whitespacesAndNewlines))
+        case "AddPartialTranscript":
+            guard let transcript = decoded.metadata?.transcript else {
+                throw STTError.decodingError("Speechmatics live AddPartialTranscript message missing metadata.transcript.")
+            }
+            return .interim(transcript.trimmingCharacters(in: .whitespacesAndNewlines))
+        case "Error":
+            let detail = decoded.reason ?? decoded.error_message ?? decoded.error ?? decoded.type ?? "unknown stream error"
+            throw STTError.networkError("Speechmatics live stream error: \(detail)")
+        default:
+            return .ignored
+        }
     }
 }
