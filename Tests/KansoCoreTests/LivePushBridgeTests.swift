@@ -1,0 +1,577 @@
+import Foundation
+import KansoCore
+
+// #52: WebSocket transport seam + push-event bridge tests. All tests run
+// against FakeWebSocketTransport; no network or real API keys.
+
+func runLivePushBridgeTests() async throws {
+    testPCM16Conversion()
+    testPCM16FrameSubdivision()
+    print("✔ PCM16 conversion and frame subdivision verified")
+    try await testPushBridgeInterimOnly()
+    try await testPushBridgeSeveralFinalsBetweenChunks()
+    print("✔ Push bridge interim/final draining verified")
+    try await testPushBridgeFinalAfterLastChunk()
+    print("✔ Push bridge stop flush exactly-once verified")
+    try await testPushBridgePreOpenBuffering()
+    print("✔ Push bridge pre-open buffering verified")
+    try await testPushBridgeCloseBeforeOpen()
+    print("✔ Push bridge close-before-open verified")
+    try await testPushBridgeSendFailure()
+    try await testPushBridgeReceiveFailure()
+    try await testPushBridgeMalformedEvent()
+    print("✔ Push bridge transport/parse failure surfacing verified")
+    try await testPushBridgeStopTimeout()
+    try await testPushBridgeStopDrainsFinalsAfterClose()
+    print("✔ Push bridge stop drain/timeout verified")
+    try await testPushBridgeSupersededSessionGuard()
+    print("✔ Push bridge superseded-session guard verified")
+}
+
+// MARK: - Fixtures
+
+private enum FixtureError: Error {
+    case boom
+}
+
+/// Tiny fixture wire format: "interim:<text>", "final:<text>", "done"
+/// (terminal), "malformed" (parser throws), anything else ignored.
+private let fixtureParser: @Sendable (WebSocketMessage) throws -> PushTranscriptEvent = { message in
+    guard case .string(let text) = message else { return .ignored }
+    if text.hasPrefix("final:") {
+        return PushTranscriptEvent.final(String(text.dropFirst(6)))
+    }
+    if text.hasPrefix("interim:") {
+        return PushTranscriptEvent.interim(String(text.dropFirst(8)))
+    }
+    if text == "malformed" {
+        throw STTError.decodingError("bad fixture event")
+    }
+    return .ignored
+}
+
+private func makeFixtureConfig(
+    stopTimeout: TimeInterval = 1,
+    frameSizeSamples: Int = 16_000,
+    closeMessages: [WebSocketMessage] = []
+) -> PushEventLiveSessionConfig {
+    PushEventLiveSessionConfig(
+        frameSizeSamples: frameSizeSamples,
+        stopTimeout: stopTimeout,
+        parseEvent: fixtureParser,
+        audioMessages: { [.data($0)] },
+        onOpenMessages: { [] },
+        closeMessages: { closeMessages },
+        isTerminalEvent: { message in
+            if case .string("done") = message { return true }
+            return false
+        }
+    )
+}
+
+private func makeFixtureSession(
+    opened: Bool = true,
+    config: PushEventLiveSessionConfig? = nil
+) -> (session: PushEventLiveSession, transport: FakeWebSocketTransport) {
+    let transport = FakeWebSocketTransport(opened: opened)
+    let session = PushEventLiveSession(transport: transport, config: config ?? makeFixtureConfig())
+    return (session, transport)
+}
+
+/// Controllable fake transport: `connect()` suspends until `open()` (or a
+/// failure/cancel), `send` before open throws, `receive()` suspends until
+/// `deliver(_:)` or an injected failure.
+private final class FakeWebSocketTransport: WebSocketTransport, @unchecked Sendable {
+    private struct State {
+        var opened = false
+        var cancelled = false
+        var cancelCount = 0
+        var sent: [WebSocketMessage] = []
+        var buffered: [WebSocketMessage] = []
+        var receiveWaiters: [CheckedContinuation<WebSocketMessage, Error>] = []
+        var connectWaiters: [CheckedContinuation<Void, Error>] = []
+        var sendError: Error?
+        var receiveError: Error?
+        var connectError: Error?
+    }
+
+    private let box: LockedBox<State>
+
+    init(opened: Bool = false) {
+        box = LockedBox(State(opened: opened))
+    }
+
+    var sentMessages: [WebSocketMessage] { box.value.sent }
+    var cancelCount: Int { box.value.cancelCount }
+
+    func connect() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            var immediateError: Error?
+            var resumeNow = false
+            box.withLock { state in
+                if state.cancelled {
+                    immediateError = CancellationError()
+                } else if let connectError = state.connectError {
+                    immediateError = connectError
+                } else if state.opened {
+                    resumeNow = true
+                } else {
+                    state.connectWaiters.append(continuation)
+                }
+            }
+            if resumeNow {
+                continuation.resume()
+            } else if let immediateError {
+                continuation.resume(throwing: immediateError)
+            }
+        }
+    }
+
+    func send(_ message: WebSocketMessage) async throws {
+        var failure: Error?
+        box.withLock { state in
+            if let sendError = state.sendError {
+                failure = sendError
+            } else if state.cancelled {
+                failure = STTError.networkError("transport cancelled")
+            } else if !state.opened {
+                failure = STTError.networkError("send before open")
+            } else {
+                state.sent.append(message)
+            }
+        }
+        if let failure { throw failure }
+    }
+
+    func receive() async throws -> WebSocketMessage {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<WebSocketMessage, Error>) in
+            var immediate: WebSocketMessage?
+            var failure: Error?
+            box.withLock { state in
+                if let receiveError = state.receiveError {
+                    failure = receiveError
+                } else if state.cancelled {
+                    failure = STTError.networkError("transport cancelled")
+                } else if !state.buffered.isEmpty {
+                    immediate = state.buffered.removeFirst()
+                } else {
+                    state.receiveWaiters.append(continuation)
+                }
+            }
+            if let immediate {
+                continuation.resume(returning: immediate)
+            } else if let failure {
+                continuation.resume(throwing: failure)
+            }
+        }
+    }
+
+    func cancel() {
+        var connectWaiters: [CheckedContinuation<Void, Error>] = []
+        var receiveWaiters: [CheckedContinuation<WebSocketMessage, Error>] = []
+        box.withLock { state in
+            state.cancelCount += 1
+            state.cancelled = true
+            connectWaiters = state.connectWaiters
+            state.connectWaiters = []
+            receiveWaiters = state.receiveWaiters
+            state.receiveWaiters = []
+        }
+        let error = STTError.networkError("transport cancelled")
+        connectWaiters.forEach { $0.resume(throwing: error) }
+        receiveWaiters.forEach { $0.resume(throwing: error) }
+    }
+
+    func open() {
+        var waiters: [CheckedContinuation<Void, Error>] = []
+        box.withLock { state in
+            state.opened = true
+            waiters = state.connectWaiters
+            state.connectWaiters = []
+        }
+        waiters.forEach { $0.resume() }
+    }
+
+    func deliver(_ message: WebSocketMessage) {
+        var waiter: CheckedContinuation<WebSocketMessage, Error>?
+        box.withLock { state in
+            if state.cancelled || state.receiveError != nil { return }
+            if !state.receiveWaiters.isEmpty {
+                waiter = state.receiveWaiters.removeFirst()
+            } else {
+                state.buffered.append(message)
+            }
+        }
+        waiter?.resume(returning: message)
+    }
+
+    func failConnect(with error: Error) {
+        var waiters: [CheckedContinuation<Void, Error>] = []
+        box.withLock { state in
+            state.connectError = error
+            waiters = state.connectWaiters
+            state.connectWaiters = []
+        }
+        waiters.forEach { $0.resume(throwing: error) }
+    }
+
+    func failReceive(with error: Error) {
+        var waiters: [CheckedContinuation<WebSocketMessage, Error>] = []
+        box.withLock { state in
+            state.receiveError = error
+            waiters = state.receiveWaiters
+            state.receiveWaiters = []
+        }
+        waiters.forEach { $0.resume(throwing: error) }
+    }
+
+    func failSends(with error: Error) {
+        box.withLock { $0.sendError = error }
+    }
+}
+
+private func pushPollPeek(
+    _ session: PushEventLiveSession,
+    until predicate: (LiveStreamStep) -> Bool
+) async -> LiveStreamStep {
+    var last = LiveStreamStep.empty
+    for _ in 0..<100 {
+        last = await session.peekStep()
+        if predicate(last) { return last }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+    }
+    return last
+}
+
+private func pushPollUntil(
+    _ condition: () -> Bool
+) async -> Bool {
+    for _ in 0..<100 {
+        if condition() { return true }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+    }
+    return condition()
+}
+
+private func assertNetworkError(_ error: Error?, _ message: String) {
+    if let sttError = error as? STTError, case .networkError = sttError {
+        return
+    }
+    assertionFailure("\(message) (got \(String(describing: error)))")
+}
+
+// MARK: - PCM16 conversion
+
+private func testPCM16Conversion() {
+    // Silence stays silence.
+    assert(PCM16Converter.pcm16Data(from: [0, 0, 0]) == Data([0, 0, 0, 0, 0, 0]), "Silence must stay silence")
+    // Full-scale positive: 1.0 -> 32767 (0x7FFF little-endian).
+    assert(PCM16Converter.pcm16Data(from: [1.0]) == Data([0xFF, 0x7F]), "Full-scale positive must be 32767 LE")
+    // Full-scale negative: -1.0 -> -32767 (0x8001 little-endian), per WAVWriter idiom.
+    assert(PCM16Converter.pcm16Data(from: [-1.0]) == Data([0x01, 0x80]), "Full-scale negative must be -32767 LE")
+    // Half scale: 0.5 * 32767 = 16383.5 -> 16383 (0x3FFF little-endian).
+    assert(PCM16Converter.pcm16Data(from: [0.5]) == Data([0xFF, 0x3F]), "Half scale mismatch")
+    // Out-of-range values clip instead of wrapping/trapping.
+    assert(PCM16Converter.pcm16Data(from: [2.0]) == Data([0xFF, 0x7F]), "Over-range must clip to 32767")
+    assert(PCM16Converter.pcm16Data(from: [-2.0]) == Data([0x01, 0x80]), "Under-range must clip to -32767")
+    // NaN converts to silence rather than trapping.
+    assert(PCM16Converter.pcm16Data(from: [Float.nan]) == Data([0, 0]), "NaN must convert to silence")
+    // Empty input is empty output.
+    assert(PCM16Converter.pcm16Data(from: []).isEmpty, "Empty samples must give empty data")
+}
+
+private func testPCM16FrameSubdivision() {
+    let samples: [Float] = [0.1, 0.2, 0.3, 0.4, 0.5]
+    let frames = PCM16Converter.subdividedFrames(from: samples, frameSizeSamples: 2)
+    assert(frames.map(\.count) == [2, 2, 1], "Subdivision sizes mismatch: \(frames.map(\.count))")
+    assert(frames[0] == [0.1, 0.2] && frames[2] == [0.5], "Subdivision content mismatch")
+    // Non-positive frame size means "whole chunk as one frame".
+    assert(PCM16Converter.subdividedFrames(from: samples, frameSizeSamples: 0) == [samples], "Zero frame size must yield one frame")
+    assert(PCM16Converter.subdividedFrames(from: samples, frameSizeSamples: -3) == [samples], "Negative frame size must yield one frame")
+    // Empty input yields no frames.
+    assert(PCM16Converter.subdividedFrames(from: [], frameSizeSamples: 2).isEmpty, "Empty input must yield no frames")
+    // The Data convenience composes subdivision + conversion.
+    let dataFrames = PCM16Converter.pcm16Frames(from: samples, frameSizeSamples: 2)
+    assert(dataFrames.map(\.count) == [4, 4, 2], "PCM16 frame byte counts mismatch: \(dataFrames.map(\.count))")
+    assert(
+        dataFrames[0] == PCM16Converter.pcm16Data(from: [0.1, 0.2]),
+        "PCM16 frames must equal per-frame conversion"
+    )
+}
+
+// MARK: - Bridge draining
+
+private func testPushBridgeInterimOnly() async throws {
+    let (session, transport) = makeFixtureSession()
+    transport.deliver(.string("interim:hel"))
+    var peeked = await pushPollPeek(session) { $0.pendingText == "hel" }
+    assert(peeked.pendingText == "hel", "Interim must become pending, got [\(peeked.pendingText)]")
+    assert(peeked.committedDelta.isEmpty, "Interim must never commit, got [\(peeked.committedDelta)]")
+
+    transport.deliver(.string("interim:hello"))
+    peeked = await pushPollPeek(session) { $0.pendingText == "hello" }
+    assert(peeked.pendingText == "hello", "Newer interim must replace pending, got [\(peeked.pendingText)]")
+
+    // No new events: a chunk returns an empty delta with the last pending snapshot.
+    let step = try await session.process(chunk: [0.1, 0.2])
+    assert(step.committedDelta.isEmpty, "No-event chunk must have empty delta, got [\(step.committedDelta)]")
+    assert(step.pendingText == "hello", "No-event chunk must repeat last pending, got [\(step.pendingText)]")
+}
+
+private func testPushBridgeSeveralFinalsBetweenChunks() async throws {
+    let (session, transport) = makeFixtureSession()
+    transport.deliver(.string("interim:one-ish"))
+    transport.deliver(.string("final:one"))
+    transport.deliver(.string("final:two"))
+    transport.deliver(.string("final:three"))
+    let peeked = await pushPollPeek(session) { $0.committedDelta == "one two three" }
+    assert(peeked.committedDelta == "one two three", "Finals must concatenate in arrival order, got [\(peeked.committedDelta)]")
+    assert(peeked.pendingText.isEmpty, "Final must clear the segment interim, got [\(peeked.pendingText)]")
+
+    let step = try await session.process(chunk: [0.1])
+    assert(step.committedDelta == "one two three", "Drained delta mismatch: [\(step.committedDelta)]")
+    assert(step.pendingText.isEmpty, "Pending must stay cleared after final, got [\(step.pendingText)]")
+
+    // Draining is destructive: the next chunk does not repeat the finals.
+    let next = try await session.process(chunk: [0.1])
+    assert(next.committedDelta.isEmpty, "Finals must drain exactly once, got [\(next.committedDelta)]")
+}
+
+private func testPushBridgeFinalAfterLastChunk() async throws {
+    let (session, transport) = makeFixtureSession(
+        config: makeFixtureConfig(closeMessages: [.string("close")])
+    )
+    let step = try await session.process(chunk: [0.1, 0.2, 0.3])
+    assert(step == LiveStreamStep.empty, "First chunk must be empty, got \(step)")
+
+    transport.deliver(.string("final:tail words"))
+    transport.deliver(.string("done"))
+    let peeked = await pushPollPeek(session) { $0.committedDelta == "tail words" }
+    assert(peeked.committedDelta == "tail words", "Late final must be buffered, got [\(peeked.committedDelta)]")
+
+    let flushed = try await session.stop()
+    assert(flushed.committedDelta == "tail words", "Stop must flush buffered finals, got [\(flushed.committedDelta)]")
+    let closeCount = transport.sentMessages.filter { $0 == .string("close") }.count
+    assert(closeCount == 1, "Close hook must be sent exactly once, got \(closeCount)")
+    assert(transport.cancelCount == 1, "Stop must cancel transport exactly once, got \(transport.cancelCount)")
+
+    // Second stop is idempotent and must not redeliver the flush.
+    let again = try await session.stop()
+    assert(again == LiveStreamStep.empty, "Second stop must return empty, got \(again)")
+    assert(transport.cancelCount == 1, "Second stop must not re-cancel, got \(transport.cancelCount)")
+}
+
+private func testPushBridgeStopDrainsFinalsAfterClose() async throws {
+    let (session, transport) = makeFixtureSession(
+        config: makeFixtureConfig(closeMessages: [.string("close")])
+    )
+    _ = try await session.process(chunk: [0.1])
+
+    let stopTask = Task { try await session.stop() }
+    let sawClose = await pushPollUntil {
+        transport.sentMessages.contains(.string("close"))
+    }
+    assert(sawClose, "Stop must send the close hook")
+
+    transport.deliver(.string("final:late final"))
+    transport.deliver(.string("done"))
+    let flushed = try await stopTask.value
+    assert(flushed.committedDelta == "late final", "Stop must drain finals arriving after close, got [\(flushed.committedDelta)]")
+}
+
+// MARK: - Pre-open buffering / close-before-open
+
+private func testPushBridgePreOpenBuffering() async throws {
+    let config = makeFixtureConfig(frameSizeSamples: 2)
+    let (session, transport) = makeFixtureSession(opened: false, config: config)
+
+    let chunk1: [Float] = [0.5, -0.5, 0.25]
+    let chunk2: [Float] = [0.1, 0.2]
+    let finished1 = LockedBox(false)
+    let finished2 = LockedBox(false)
+    let task1 = Task { () -> Result<LiveStreamStep, Error> in
+        let result: Result<LiveStreamStep, Error>
+        do { result = .success(try await session.process(chunk: chunk1)) }
+        catch { result = .failure(error) }
+        finished1.withLock { $0 = true }
+        return result
+    }
+    // Give task1 a moment to enqueue before task2 starts, so chunk order is pinned.
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    let task2 = Task { () -> Result<LiveStreamStep, Error> in
+        let result: Result<LiveStreamStep, Error>
+        do { result = .success(try await session.process(chunk: chunk2)) }
+        catch { result = .failure(error) }
+        finished2.withLock { $0 = true }
+        return result
+    }
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    // process() must not return before the audio is sent: this is what keeps
+    // the coordinator's chunk-lag accounting honest for queued audio.
+    assert(!finished1.value && !finished2.value, "Pre-open process() must block until audio is sent")
+    assert(transport.sentMessages.isEmpty, "No audio may be sent before open, got \(transport.sentMessages)")
+
+    let openWaiter = Task { try await session.waitUntilOpen() }
+    transport.open()
+    try await openWaiter.value
+
+    let result1 = await task1.value
+    let result2 = await task2.value
+    guard case .success = result1, case .success = result2 else {
+        assertionFailure("Pre-open chunks must succeed after open: \(result1), \(result2)")
+    }
+    let expectedFrames =
+        PCM16Converter.pcm16Frames(from: chunk1, frameSizeSamples: 2)
+        + PCM16Converter.pcm16Frames(from: chunk2, frameSizeSamples: 2)
+    let expectedMessages = expectedFrames.map(WebSocketMessage.data)
+    assert(transport.sentMessages == expectedMessages, "Buffered frames must be sent in order after open, got \(transport.sentMessages)")
+}
+
+private func testPushBridgeCloseBeforeOpen() async throws {
+    let (session, transport) = makeFixtureSession(opened: false)
+
+    let finished = LockedBox(false)
+    let processTask = Task { () -> Result<LiveStreamStep, Error> in
+        let result: Result<LiveStreamStep, Error>
+        do { result = .success(try await session.process(chunk: [0.1, 0.2])) }
+        catch { result = .failure(error) }
+        finished.withLock { $0 = true }
+        return result
+    }
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    assert(!finished.value, "Process must block while the transport is not open")
+
+    let stopped = try await session.stop()
+    assert(stopped.committedDelta.isEmpty, "Close-before-open stop must flush nothing, got [\(stopped.committedDelta)]")
+    assert(transport.cancelCount == 1, "Close-before-open stop must cancel transport once, got \(transport.cancelCount)")
+
+    let processResult = await processTask.value
+    switch processResult {
+    case .success(let step):
+        assertionFailure("Pending process must fail after close-before-open, got \(step)")
+    case .failure(let error):
+        assertNetworkError(error, "Pending process must surface a stream error")
+    }
+
+    // Idempotent: a second stop returns empty and does not re-cancel.
+    let again = try await session.stop()
+    assert(again == LiveStreamStep.empty, "Second stop must return empty, got \(again)")
+    assert(transport.cancelCount == 1, "Second stop must not re-cancel, got \(transport.cancelCount)")
+}
+
+// MARK: - Failures
+
+private func testPushBridgeSendFailure() async throws {
+    let (session, transport) = makeFixtureSession()
+    try await session.waitUntilOpen()
+    transport.failSends(with: FixtureError.boom)
+
+    var thrown: Error?
+    do { _ = try await session.process(chunk: [0.1, 0.2]) }
+    catch { thrown = error }
+    assertNetworkError(thrown, "Send failure must surface as STTError.networkError")
+}
+
+private func testPushBridgeReceiveFailure() async throws {
+    let (session, transport) = makeFixtureSession()
+    try await session.waitUntilOpen()
+    _ = try await session.process(chunk: [0.1])
+
+    transport.failReceive(with: FixtureError.boom)
+    // The receive loop latches the failure asynchronously; poll process()
+    // until it surfaces. Each attempt also proves the failure is sticky.
+    var surfaced: Error?
+    for _ in 0..<100 {
+        do { _ = try await session.process(chunk: [0.1]) }
+        catch { surfaced = error; break }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+    }
+    assertNetworkError(surfaced, "Receive failure must surface as STTError.networkError")
+
+    // Stop on a failed session rethrows the latched failure rather than
+    // silently succeeding.
+    var stopThrown: Error?
+    do { _ = try await session.stop() }
+    catch { stopThrown = error }
+    assertNetworkError(stopThrown, "Stop after receive failure must throw the failure")
+
+    // But stop stays idempotent afterwards.
+    let again = try await session.stop()
+    assert(again == LiveStreamStep.empty, "Stop after failed stop must return empty, got \(again)")
+}
+
+private func testPushBridgeMalformedEvent() async throws {
+    let (session, transport) = makeFixtureSession()
+    try await session.waitUntilOpen()
+    _ = try await session.process(chunk: [0.1])
+
+    transport.deliver(.string("malformed"))
+    var surfaced: Error?
+    for _ in 0..<100 {
+        do { _ = try await session.process(chunk: [0.1]) }
+        catch { surfaced = error; break }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+    }
+    if let sttError = surfaced as? STTError, case .decodingError = sttError {
+        // expected
+    } else {
+        assertionFailure("Malformed event must surface as STTError.decodingError, got \(String(describing: surfaced))")
+    }
+}
+
+// MARK: - Stop timeout
+
+private func testPushBridgeStopTimeout() async throws {
+    let (session, transport) = makeFixtureSession(
+        config: makeFixtureConfig(stopTimeout: 0.2, closeMessages: [.string("close")])
+    )
+    try await session.waitUntilOpen()
+    _ = try await session.process(chunk: [0.1])
+
+    let started = Date()
+    var thrown: Error?
+    do { _ = try await session.stop() }
+    catch { thrown = error }
+    let elapsed = Date().timeIntervalSince(started)
+    assertNetworkError(thrown, "Stop timeout must surface as a stream error, not hang")
+    assert(elapsed < 5, "Stop timeout must be bounded, took \(elapsed)s")
+    assert(transport.cancelCount == 1, "Timed-out stop must cancel transport once, got \(transport.cancelCount)")
+    let closeCount = transport.sentMessages.filter { $0 == .string("close") }.count
+    assert(closeCount == 1, "Close hook must be sent exactly once before timeout, got \(closeCount)")
+
+    let again = try await session.stop()
+    assert(again == LiveStreamStep.empty, "Stop after timeout must return empty, got \(again)")
+}
+
+// MARK: - Superseded session guard
+
+private func testPushBridgeSupersededSessionGuard() async throws {
+    let (sessionA, transportA) = makeFixtureSession()
+    let (sessionB, transportB) = makeFixtureSession()
+    assert(sessionA.sessionID != sessionB.sessionID, "Sessions must have distinct identities")
+
+    // Session A ends; late activity on A must not deliver steps, and must
+    // not leak into the newer session B.
+    _ = try await sessionA.process(chunk: [0.1])
+    transportA.deliver(.string("final:from a"))
+    _ = await pushPollPeek(sessionA) { $0.committedDelta == "from a" }
+    transportA.deliver(.string("done"))
+    let flushedA = try await sessionA.stop()
+    assert(flushedA.committedDelta == "from a", "Session A must flush its own final, got [\(flushedA.committedDelta)]")
+
+    transportA.deliver(.string("final:stale"))
+    transportB.deliver(.string("final:from b"))
+    let peekedB = await pushPollPeek(sessionB) { $0.committedDelta == "from b" }
+    assert(peekedB.committedDelta == "from b", "Session B must not see session A text, got [\(peekedB.committedDelta)]")
+
+    var thrown: Error?
+    do { _ = try await sessionA.process(chunk: [0.1]) }
+    catch { thrown = error }
+    assertNetworkError(thrown, "Stopped session must refuse new chunks")
+
+    let againA = try await sessionA.stop()
+    assert(againA == LiveStreamStep.empty, "Stopped session stop must stay empty, got \(againA)")
+
+    let stepB = try await sessionB.process(chunk: [0.1])
+    assert(stepB.committedDelta == "from b", "Session B must deliver its own final, got [\(stepB.committedDelta)]")
+}
