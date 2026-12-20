@@ -151,7 +151,7 @@ private func smPollPeek(
     return last
 }
 
-private func smPollUntil(_ condition: () -> Bool) async -> Bool {
+private func smPollUntil(_ condition: @Sendable () -> Bool) async -> Bool {
     for _ in 0..<100 {
         if condition() { return true }
         try? await Task.sleep(nanoseconds: 20_000_000)
