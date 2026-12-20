@@ -139,7 +139,7 @@ private func oaiPollPeek(
     return last
 }
 
-private func oaiPollUntil(_ condition: () -> Bool) async -> Bool {
+private func oaiPollUntil(_ condition: @Sendable () -> Bool) async -> Bool {
     for _ in 0..<100 {
         if condition() { return true }
         try? await Task.sleep(nanoseconds: 20_000_000)
@@ -538,7 +538,7 @@ private func testOpenAIRealtimeSessionUpdateBeforeAudio() async throws {
     assert(audioData?.count == 12, "Upsampled append must be 6 PCM16 samples (12 bytes), got \(audioData?.count ?? -1)")
     let firstSample = audioData.flatMap { data -> Int16? in
         guard data.count >= 2 else { return nil }
-        return Int16(littleEndian: UInt16(data[0]) | (UInt16(data[1]) << 8))
+        return Int16(bitPattern: (UInt16(data[0]) | (UInt16(data[1]) << 8)).littleEndian)
     }
     assert(firstSample == 0, "First upsampled sample must be the first input sample (0), got \(String(describing: firstSample))")
 
@@ -746,7 +746,7 @@ private func testOpenAIRealtimeUpsampling() {
     assert(upsampled.count == 12, "4 samples at 16k must become 6 at 24k (12 bytes), got \(upsampled.count)")
     var samples: [Int16] = []
     for offset in stride(from: 0, to: upsampled.count, by: 2) {
-        samples.append(Int16(littleEndian: UInt16(upsampled[offset]) | (UInt16(upsampled[offset + 1]) << 8)))
+        samples.append(Int16(bitPattern: (UInt16(upsampled[offset]) | (UInt16(upsampled[offset + 1]) << 8)).littleEndian))
     }
     assert(samples == [0, 10922, 5461, -16383, 16384, 32767], "Linear 3:2 upsampling mismatch: \(samples)")
     assert(OpenAIRealtimeTranscription.upsampled24000HzPCM16(Data()).isEmpty, "Empty input must upsample to empty")
