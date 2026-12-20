@@ -3,26 +3,43 @@ import Foundation
 /// Configuration for the Google Gemini Developer API Remote STT Engine.
 public struct GeminiSTTConfig: Sendable, Equatable {
     public static let defaultModel = "gemini-3.5-transcribe"
+    /// Default model for the Gemini Live transcription route (#58). The
+    /// Live API uses a different model family than batch `generateContent`,
+    /// so this is stored separately from `model`: an existing custom batch
+    /// model choice is never overwritten by (or leaked into) the live path.
+    public static let defaultLiveModel = "gemini-transcribe-live-1"
 
     public let apiKey: String?
     public let model: String
+    /// Live (`BidiGenerateContent`) model selection, e.g.
+    /// `gemini-transcribe-live-1`. Only used by live sessions; the batch
+    /// `model` above never changes.
+    public let liveModel: String
     public let timeoutInterval: TimeInterval
 
     public init(
         apiKey: String? = nil,
         model: String = defaultModel,
+        liveModel: String = defaultLiveModel,
         timeoutInterval: TimeInterval = 30.0
     ) {
         self.apiKey = apiKey
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
         self.model = trimmed.isEmpty ? Self.defaultModel : trimmed
+        let trimmedLive = liveModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.liveModel = trimmedLive.isEmpty ? Self.defaultLiveModel : trimmedLive
         self.timeoutInterval = timeoutInterval
     }
 }
 
 /// Remote STT engine backed by the Google Gemini Developer API (AI Studio).
-/// Uses official `v1beta/models/gemini-3.5-transcribe:generateContent` with
+/// Batch uses official `v1beta/models/gemini-3.5-transcribe:generateContent` with
 /// base64 `inline_data` plus `generationConfig.audioTranscriptionConfig`.
+/// Also conforms to `LiveStreamingEngine` (#58): live sessions stream
+/// interim/finalized transcripts over the Gemini Live API while recording
+/// (preview in the HUD, or inserted live with the generalized
+/// live-insertion preference on); with that preference off the unchanged
+/// batch path above produces the pasted text on release.
 /// Docs: https://ai.google.dev/gemini-api/docs/generate-content/transcribe
 public final class GeminiSTTEngine: SpeechToTextEngine, @unchecked Sendable {
     public let identifier: String
@@ -31,15 +48,18 @@ public final class GeminiSTTEngine: SpeechToTextEngine, @unchecked Sendable {
     public let config: GeminiSTTConfig
 
     private let session: URLSession
+    private let transportFactory: any WebSocketTransportFactory
 
     public init(
         config: GeminiSTTConfig,
-        session: URLSession = .shared
+        session: URLSession = .shared,
+        transportFactory: any WebSocketTransportFactory = URLSessionWebSocketTransportFactory()
     ) {
         self.config = config
         self.identifier = "gemini.\(config.model)"
         self.displayName = "Gemini (\(config.model))"
         self.session = session
+        self.transportFactory = transportFactory
     }
 
     private var trimmedKey: String? {
@@ -230,5 +250,225 @@ public final class GeminiSTTEngine: SpeechToTextEngine, @unchecked Sendable {
         } catch {
             throw STTError.decodingError(error.localizedDescription)
         }
+    }
+}
+
+/// Live streaming (#58): the same engine streams Gemini Live interim and
+/// finalized transcripts over `BidiGenerateContent` while recording.
+/// Whether finals preview-only in the HUD or insert live into the target
+/// app is the coordinator's generalized live-insertion preference, not
+/// this engine's concern; in preview mode the batch `transcribe` above
+/// still produces the pasted text on release.
+///
+/// Manual VAD mapping onto the #52 bridge hooks (push-to-talk):
+/// - Session start (`onOpenMessages`, sent by the bridge as soon as the
+///   socket opens, before any buffered audio is flushed): the session
+///   setup message, then `activityStart` — dictation start is exactly
+///   when the coordinator creates the live session.
+/// - Audio (`audioMessages`): each PCM16 frame as a `realtimeInput.audio`
+///   blob (`audio/pcm;rate=16000`), subdivided to ~100 ms frames.
+/// - Release (`closeMessages`, sent by the bridge's `stop()` before it
+///   drains): `activityEnd`, then `audioStreamEnd`.
+///
+/// Audio arriving before the socket opens is buffered by the bridge and
+/// only sent after the setup + activityStart messages are on the wire.
+extension GeminiSTTEngine: LiveStreamingEngine {
+    /// Gemini Live bidirectional endpoint (v1beta documented route).
+    public static let baseLiveURL = URL(string: "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")!
+    /// Wire MIME type for raw 16 kHz mono PCM16 audio.
+    public static let audioMimeType = "audio/pcm;rate=16000"
+    /// ~100 ms frames at 16 kHz, per the Gemini Live chunk guidance.
+    public static let liveFrameSizeSamples = 1_600
+
+    /// Manual-VAD markers (only valid because setup disables automatic
+    /// activity detection).
+    public static let activityStartMessage = "{\"realtimeInput\":{\"activityStart\":{}}}"
+    public static let activityEndMessage = "{\"realtimeInput\":{\"activityEnd\":{}}}"
+    public static let audioStreamEndMessage = "{\"realtimeInput\":{\"audioStreamEnd\":true}}"
+
+    public func makeLiveStreamSession(language: String?) async throws -> any LiveStreamSession {
+        let request = try buildLiveRequest(language: language)
+        let transport = try transportFactory.makeTransport(request: request)
+        let setupMessage = buildSessionSetupMessage(language: language)
+        let config = PushEventLiveSessionConfig(
+            frameSizeSamples: Self.liveFrameSizeSamples,
+            parseEvent: Self.parseLiveEvent,
+            audioMessages: { [Self.audioMessage(forPCMFrame: $0)] },
+            onOpenMessages: { [setupMessage, .string(Self.activityStartMessage)] },
+            closeMessages: { [.string(Self.activityEndMessage), .string(Self.audioStreamEndMessage)] },
+            isTerminalEvent: Self.isTerminalLiveEvent
+        )
+        return PushEventLiveSession(transport: transport, config: config)
+    }
+
+    /// Builds the streaming `GET wss://.../BidiGenerateContent` upgrade
+    /// request: the stored key as `?key=` and `x-goog-api-key`, like
+    /// batch. A missing key throws the same 401 as `buildRequest`, before
+    /// connecting, so the coordinator's live-error path falls back to
+    /// the batch transcription in preview mode.
+    public func buildLiveRequest(language: String?) throws -> URLRequest {
+        guard let key = trimmedKey else {
+            throw STTError.httpError(statusCode: 401, message: "Missing Gemini API key. Paste one from Google AI Studio in Settings.")
+        }
+        var components = URLComponents(url: Self.baseLiveURL, resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "key", value: key)]
+        guard let url = components.url else {
+            throw STTError.invalidEndpoint("Could not construct Gemini Live API URL")
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = config.timeoutInterval
+        request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
+        return request
+    }
+
+    /// The `setup` message sent on open for this engine's live model.
+    public func buildSessionSetupMessage(language: String?) -> WebSocketMessage {
+        Self.sessionSetupMessage(liveModel: config.liveModel, language: language)
+    }
+
+    /// Builds the Gemini Live session setup: TEXT response modality with
+    /// input audio transcription enabled, automatic activity detection
+    /// disabled (manual VAD owns turn boundaries for push-to-talk).
+    /// `mode` is pinned to VERBATIM because VERBATIM finals are
+    /// per-segment appendable transcripts, whereas SMART finals return
+    /// the cumulative session text — appending those would duplicate
+    /// earlier segments. A configured language maps through the same
+    /// BCP-47 helper as batch; omitting it leaves auto-detection on.
+    public static func sessionSetupMessage(liveModel: String, language: String?) -> WebSocketMessage {
+        let trimmed = liveModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effective = trimmed.isEmpty ? GeminiSTTConfig.defaultLiveModel : trimmed
+        let model = effective.hasPrefix("models/") ? effective : "models/\(effective)"
+
+        var transcriptionConfig: [String: Any] = ["mode": "VERBATIM"]
+        if let code = bcp47Code(for: language) {
+            transcriptionConfig["languageCodes"] = [code]
+        }
+
+        let setup: [String: Any] = [
+            "model": model,
+            "generationConfig": ["responseModalities": ["TEXT"]],
+            "inputAudioTranscription": transcriptionConfig,
+            "realtimeInputConfig": [
+                "automaticActivityDetection": ["disabled": true]
+            ],
+        ]
+        return jsonMessage(["setup": setup])
+    }
+
+    /// Encodes one PCM16 frame as a `realtimeInput.audio` JSON message.
+    public static func audioMessage(forPCMFrame frameData: Data) -> WebSocketMessage {
+        jsonMessage([
+            "realtimeInput": [
+                "audio": [
+                    "data": frameData.base64EncodedString(),
+                    "mimeType": audioMimeType,
+                ]
+            ]
+        ])
+    }
+
+    private static func jsonMessage(_ object: [String: Any]) -> WebSocketMessage {
+        // Only strings/bools/arrays/dicts of them are passed, so
+        // serialization cannot fail.
+        .string(String(decoding: try! JSONSerialization.data(withJSONObject: object), as: UTF8.self))
+    }
+
+    /// Parses one pushed Gemini Live message into the bridge's event
+    /// model: `interimInputTranscription` replaces pending (interim);
+    /// `inputTranscription` appends to committed (final) and wins when a
+    /// message carries both. `modelTurn`/`outputTranscription` text is
+    /// the model's reply channel and must never leak into dictation;
+    /// `setupComplete`, turn/generation-complete flags alone, and other
+    /// unrelated message types are ignored. Top-level `error` messages
+    /// throw stream errors; malformed JSON throws a decoding error.
+    public static func parseLiveEvent(_ message: WebSocketMessage) throws -> PushTranscriptEvent {
+        let data: Data
+        switch message {
+        case .string(let text):
+            data = Data(text.utf8)
+        case .data(let bytes):
+            data = bytes
+        }
+        struct Transcription: Decodable {
+            let text: String?
+            let languageCode: String?
+        }
+        struct ServerContent: Decodable {
+            let inputTranscription: Transcription?
+            let interimInputTranscription: Transcription?
+            let turnComplete: Bool?
+            let generationComplete: Bool?
+        }
+        struct ErrorValue: Decodable {
+            let message: String?
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.singleValueContainer()
+                if let text = try? container.decode(String.self) {
+                    message = text
+                    return
+                }
+                struct ObjectValue: Decodable {
+                    let message: String?
+                }
+                if let object = try? container.decode(ObjectValue.self) {
+                    message = object.message
+                } else {
+                    message = nil
+                }
+            }
+        }
+        struct LiveMessage: Decodable {
+            let serverContent: ServerContent?
+            let error: ErrorValue?
+        }
+        let decoded: LiveMessage
+        do {
+            decoded = try JSONDecoder().decode(LiveMessage.self, from: data)
+        } catch {
+            throw STTError.decodingError("Malformed Gemini Live event: \(error.localizedDescription)")
+        }
+        if let error = decoded.error {
+            let detail = error.message ?? "unknown stream error"
+            throw STTError.networkError("Gemini Live stream error: \(detail)")
+        }
+        let content = decoded.serverContent
+        if let final = content?.inputTranscription {
+            let text = (final.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return .final(text, language: final.languageCode)
+        }
+        if let interim = content?.interimInputTranscription {
+            let text = (interim.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return .interim(text, language: interim.languageCode)
+        }
+        return .ignored
+    }
+
+    /// True for the server message that signals the turn is finished
+    /// (`turnComplete`/`generationComplete`): after the release signals
+    /// the bridge's stop drain can complete without waiting for the
+    /// socket (which the server keeps open for the session) to close.
+    /// A finalized transcript alone is not terminal — more finals may
+    /// follow within the same drain window.
+    public static func isTerminalLiveEvent(_ message: WebSocketMessage) -> Bool {
+        let data: Data
+        switch message {
+        case .string(let text):
+            data = Data(text.utf8)
+        case .data(let bytes):
+            data = bytes
+        }
+        struct Probe: Decodable {
+            struct Content: Decodable {
+                let turnComplete: Bool?
+                let generationComplete: Bool?
+            }
+            let serverContent: Content?
+        }
+        guard let decoded = try? JSONDecoder().decode(Probe.self, from: data) else {
+            return false
+        }
+        return decoded.serverContent?.turnComplete == true
+            || decoded.serverContent?.generationComplete == true
     }
 }

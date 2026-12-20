@@ -15,6 +15,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var cacheDirectory: String
     @Published public var geminiApiKey: String
     @Published public var geminiModel: String
+    @Published public var geminiLiveModel: String
     @Published public var deepgramApiKey: String
     @Published public var deepgramModel: String
     @Published public var cloudflareAccountID: String
@@ -56,6 +57,7 @@ public final class SettingsViewModel: ObservableObject {
         self.cacheDirectory = UserDefaults.standard.string(forKey: "whisperkit_cache_directory") ?? WhisperKitConfig.defaultDownloadBase.path
         self.geminiApiKey = UserDefaults.standard.string(forKey: "gemini_api_key") ?? ""
         self.geminiModel = UserDefaults.standard.string(forKey: "gemini_model") ?? GeminiSTTConfig.defaultModel
+        self.geminiLiveModel = UserDefaults.standard.string(forKey: "gemini_live_model") ?? GeminiSTTConfig.defaultLiveModel
         self.deepgramApiKey = UserDefaults.standard.string(forKey: "deepgram_api_key") ?? ""
         self.deepgramModel = UserDefaults.standard.string(forKey: "deepgram_model") ?? DeepgramSTTConfig.defaultModel
         self.cloudflareAccountID = UserDefaults.standard.string(forKey: "cloudflare_account_id") ?? ""
@@ -84,12 +86,14 @@ public final class SettingsViewModel: ObservableObject {
     }
 
     /// Whether the selected provider can stream live (its factory-built
-    /// engine conforms to `LiveStreamingEngine`). The generalized
-    /// live-insertion toggle is shown exactly then — availability
-    /// derives from engine capability, not from a provider list
-    /// maintained in this view. For Remote/Mistral this is conditional:
-    /// the factory builds the live engine only for an explicit realtime
-    /// selection on the Mistral endpoint (see `mistralRealtimeModeText`).
+    /// engine conforms to `LiveStreamingEngine`): Whistle, Deepgram,
+    /// Cloudflare, AssemblyAI, Speechmatics and Gemini conform today.
+    /// The generalized live-insertion toggle is shown exactly then —
+    /// availability derives from engine capability, not from a provider
+    /// list maintained in this view. For Remote/Mistral this is
+    /// conditional: the factory builds the live engine only for an
+    /// explicit realtime selection on the Mistral endpoint (see
+    /// `mistralRealtimeModeText`).
     public var isLiveInsertionAvailable: Bool {
         DictationCoordinator.isLiveCapable(providerMode: providerMode)
     }
@@ -155,6 +159,7 @@ public final class SettingsViewModel: ObservableObject {
         UserDefaults.standard.set(cacheDirectory, forKey: "whisperkit_cache_directory")
         UserDefaults.standard.set(geminiApiKey, forKey: "gemini_api_key")
         UserDefaults.standard.set(geminiModel, forKey: "gemini_model")
+        UserDefaults.standard.set(geminiLiveModel, forKey: "gemini_live_model")
         UserDefaults.standard.set(deepgramApiKey, forKey: "deepgram_api_key")
         UserDefaults.standard.set(deepgramModel, forKey: "deepgram_model")
         UserDefaults.standard.set(cloudflareAccountID, forKey: "cloudflare_account_id")
@@ -297,11 +302,15 @@ public struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: viewModel.geminiApiKey) { viewModel.save() }
 
-                    TextField("Model Name:", text: $viewModel.geminiModel)
+                    TextField("Batch Model Name:", text: $viewModel.geminiModel)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: viewModel.geminiModel) { viewModel.save() }
 
-                    Text("Cloud transcription via Gemini Developer API free tier (rate-limited daily requests). Audio leaves the device, unlike Local mode.")
+                    TextField("Live Model Name:", text: $viewModel.geminiLiveModel)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: viewModel.geminiLiveModel) { viewModel.save() }
+
+                    Text("Cloud transcription via Gemini Developer API free tier (rate-limited daily requests). Audio leaves the device, unlike Local mode. Live preview/insertion uses the separate Gemini Live API with its own model (default gemini-transcribe-live-1, recorded above — changing it never changes your batch model): audio streams to Google for the whole dictation and is billed per realtime session, manual voice activity follows your trigger (activity starts on press, ends on release), and there is no speaker diarization in live sessions. In preview mode the pasted text on release still comes from the batch model above. Google lists Indonesian (id-ID) among the supported live languages; Kanso has not yet verified it with a live key during manual dogfooding, so treat Indonesian live quality as unverified for now.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .deepgram {

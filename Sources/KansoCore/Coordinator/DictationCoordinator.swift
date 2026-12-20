@@ -15,8 +15,10 @@ public enum DictationState: Sendable, Equatable {
 public final class DictationCoordinator: ObservableObject {
     /// UserDefaults key for the opt-in live-insertion setting. Generalized
     /// in #54: it applies to whichever provider conforms to
-    /// `LiveStreamingEngine`, never to a
-    /// hardcoded provider. Default off.
+    /// `LiveStreamingEngine` (Whistle, Deepgram, Cloudflare,
+    /// AssemblyAI, Speechmatics, Gemini today; Mistral Voxtral
+    /// Realtime conditionally), never to a hardcoded provider.
+    /// Default off.
     public nonisolated static let liveInsertionEnabledDefaultsKey = "live_insertion_enabled"
     /// Whistle-era key (`whistle_live_insertion_enabled`), read only as a
     /// migration fallback by `resolvedLiveInsertionEnabled(defaults:)`.
@@ -69,7 +71,9 @@ public final class DictationCoordinator: ObservableObject {
     public var liveInsertionEnabled: Bool = false
 
     /// Whether live insertion is available for the active engine — it
-    /// conforms to `LiveStreamingEngine`.
+    /// conforms to `LiveStreamingEngine` (Whistle, Deepgram,
+    /// Cloudflare, AssemblyAI, Speechmatics, Gemini today; Mistral
+    /// Voxtral Realtime conditionally).
     public var isLiveInsertionAvailable: Bool {
         Self.isLiveCapable(activeEngine)
     }
@@ -238,9 +242,14 @@ public final class DictationCoordinator: ObservableObject {
             let rawKey = defaults.string(forKey: "gemini_api_key")?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawModel = defaults.string(forKey: "gemini_model") ?? GeminiSTTConfig.defaultModel
             let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Distinct live-model key (#58): absent/blank falls back to the
+            // `gemini-transcribe-live-1` default in the config init, and a
+            // stored override never touches the batch `gemini_model` field.
+            let rawLiveModel = defaults.string(forKey: "gemini_live_model")?.trimmingCharacters(in: .whitespacesAndNewlines)
             let config = GeminiSTTConfig(
                 apiKey: (rawKey?.isEmpty == false) ? rawKey : nil,
-                model: trimmed.isEmpty ? GeminiSTTConfig.defaultModel : trimmed
+                model: trimmed.isEmpty ? GeminiSTTConfig.defaultModel : trimmed,
+                liveModel: rawLiveModel ?? GeminiSTTConfig.defaultLiveModel
             )
             return GeminiSTTEngine(config: config)
         case .deepgram:

@@ -165,6 +165,10 @@ private func testLiveCapableGatingByEngine() {
         "Speechmatics must be live-capable since #56"
     )
     assert(
+        DictationCoordinator.isLiveCapable(GeminiSTTEngine(config: GeminiSTTConfig(apiKey: "gemini-test-key"))),
+        "Gemini must be live-capable since #58"
+    )
+    assert(
         !DictationCoordinator.isLiveCapable(OpenAICompatibleSTTEngine(config: OpenAICompatibleConfig())),
         "An OpenAI-compatible batch engine must not be live-capable"
     )
@@ -173,13 +177,14 @@ private func testLiveCapableGatingByEngine() {
 private func testLiveCapableGatingByProviderMode() {
     // The factory-built engine for each mode decides capability: Whistle,
     // Deepgram (#53), Cloudflare (#62, Deepgram over the Workers AI
-    // route), AssemblyAI (#55, v3 streaming), and Speechmatics (#56,
-    // realtime WebSocket) stream live; every batch-only mode (local
-    // WhisperKit and the remaining remote providers) does not.
+    // route), AssemblyAI (#55, v3 streaming), Speechmatics (#56,
+    // realtime WebSocket), and Gemini (#58, Gemini Live API) stream
+    // live; every batch-only mode (local WhisperKit and the remaining
+    // remote providers) does not.
     let (defaults, suite) = makeSuiteDefaults()
     defer { defaults.removePersistentDomain(forName: suite) }
     for mode in STTProviderMode.allCases {
-        let expected = mode == .whistle || mode == .deepgram || mode == .cloudflare || mode == .assemblyai || mode == .speechmatics
+        let expected = mode == .whistle || mode == .deepgram || mode == .cloudflare || mode == .assemblyai || mode == .speechmatics || mode == .gemini
         let capable = DictationCoordinator.isLiveCapable(providerMode: mode, defaults: defaults)
         assert(
             capable == expected,
