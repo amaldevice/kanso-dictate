@@ -9,6 +9,8 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var baseURL: String
     @Published public var apiKey: String
     @Published public var modelName: String
+    @Published public var mistralRealtimeEnabled: Bool
+    @Published public var mistralRealtimeModel: String
     @Published public var modelVariant: String
     @Published public var cacheDirectory: String
     @Published public var geminiApiKey: String
@@ -48,6 +50,8 @@ public final class SettingsViewModel: ObservableObject {
         self.baseURL = UserDefaults.standard.string(forKey: "stt_base_url") ?? "https://api.groq.com/openai/v1"
         self.apiKey = UserDefaults.standard.string(forKey: "stt_api_key") ?? ""
         self.modelName = UserDefaults.standard.string(forKey: "stt_model") ?? "whisper-large-v3-turbo"
+        self.mistralRealtimeEnabled = UserDefaults.standard.bool(forKey: "mistral_realtime_enabled")
+        self.mistralRealtimeModel = UserDefaults.standard.string(forKey: "mistral_realtime_model") ?? MistralRealtimeSTTEngine.defaultRealtimeModel
         self.modelVariant = UserDefaults.standard.string(forKey: "whisperkit_model_variant") ?? "openai_whisper-base"
         self.cacheDirectory = UserDefaults.standard.string(forKey: "whisperkit_cache_directory") ?? WhisperKitConfig.defaultDownloadBase.path
         self.geminiApiKey = UserDefaults.standard.string(forKey: "gemini_api_key") ?? ""
@@ -80,12 +84,34 @@ public final class SettingsViewModel: ObservableObject {
     }
 
     /// Whether the selected provider can stream live (its factory-built
-    /// engine conforms to `LiveStreamingEngine`): Whistle and Deepgram
-    /// today. The generalized live-insertion toggle is shown exactly
-    /// then — availability derives from engine capability, not from a
-    /// provider list maintained in this view.
+    /// engine conforms to `LiveStreamingEngine`). The generalized
+    /// live-insertion toggle is shown exactly then — availability
+    /// derives from engine capability, not from a provider list
+    /// maintained in this view. For Remote/Mistral this is conditional:
+    /// the factory builds the live engine only for an explicit realtime
+    /// selection on the Mistral endpoint (see `mistralRealtimeModeText`).
     public var isLiveInsertionAvailable: Bool {
         DictationCoordinator.isLiveCapable(providerMode: providerMode)
+    }
+
+    /// Whether the Remote base URL is Mistral's — the only endpoint the
+    /// Voxtral Realtime selection applies to.
+    public var isMistralBaseURL: Bool {
+        MistralRealtimeSTTEngine.isMistralBaseURLString(baseURL)
+    }
+
+    /// States which mode the selected model behaves in (#57): realtime
+    /// selections stream live; the batch preset model — and every
+    /// non-Mistral endpoint — keep today's batch behaviour exactly.
+    public var mistralRealtimeModeText: String {
+        let realtimeModelName = MistralRealtimeSTTEngine.normalizedRealtimeModel(mistralRealtimeModel)
+        if mistralRealtimeEnabled && MistralRealtimeSTTEngine.isRealtimeModel(realtimeModelName) {
+            return "Mode: Realtime — \(realtimeModelName) streams live over WebSocket for live preview (and live insertion if enabled below). Audio leaves the device to Mistral, and realtime sessions are billed per session in addition to batch pricing. In preview mode the batch (\(modelName)) text is still pasted on release. The default streaming delay is 480 ms (Mistral's recommended balance of latency and accuracy)."
+        }
+        if mistralRealtimeEnabled {
+            return "Mode: Batch — Voxtral Realtime is on, but \"\(realtimeModelName)\" is not a voxtral-mini-transcribe-realtime-* model, so dictation uses batch \(modelName) with no live preview."
+        }
+        return "Mode: Batch — \(modelName) via the transcriptions endpoint, exactly as before; no live preview. Turn on Voxtral Realtime to stream live with \(MistralRealtimeSTTEngine.defaultRealtimeModel) instead."
     }
 
     /// Refreshes Whistle model status by verifying the on-disk file's hash —
@@ -123,6 +149,8 @@ public final class SettingsViewModel: ObservableObject {
         UserDefaults.standard.set(baseURL, forKey: "stt_base_url")
         UserDefaults.standard.set(apiKey, forKey: "stt_api_key")
         UserDefaults.standard.set(modelName, forKey: "stt_model")
+        UserDefaults.standard.set(mistralRealtimeEnabled, forKey: "mistral_realtime_enabled")
+        UserDefaults.standard.set(mistralRealtimeModel, forKey: "mistral_realtime_model")
         UserDefaults.standard.set(modelVariant, forKey: "whisperkit_model_variant")
         UserDefaults.standard.set(cacheDirectory, forKey: "whisperkit_cache_directory")
         UserDefaults.standard.set(geminiApiKey, forKey: "gemini_api_key")
@@ -245,6 +273,21 @@ public struct SettingsView: View {
                     TextField("Model Name:", text: $viewModel.modelName)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: viewModel.modelName) { viewModel.save() }
+
+                    if viewModel.isMistralBaseURL {
+                        Toggle("Use Voxtral Realtime (live preview)", isOn: $viewModel.mistralRealtimeEnabled)
+                            .onChange(of: viewModel.mistralRealtimeEnabled) { viewModel.save() }
+
+                        if viewModel.mistralRealtimeEnabled {
+                            TextField("Realtime Model Name:", text: $viewModel.mistralRealtimeModel)
+                                .textFieldStyle(.roundedBorder)
+                                .onChange(of: viewModel.mistralRealtimeModel) { viewModel.save() }
+                        }
+
+                        Text(viewModel.mistralRealtimeModeText)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    }
 
                     Text("Supports Groq, OpenAI, Ollama, and self-hosted vLLM endpoints.")
                         .font(.caption)
