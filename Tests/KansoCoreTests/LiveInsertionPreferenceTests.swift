@@ -183,12 +183,13 @@ private func testLiveCapableGatingByProviderMode() {
     // Deepgram (#53), Cloudflare (#62, Deepgram over the Workers AI
     // route), AssemblyAI (#55, v3 streaming), Speechmatics (#56,
     // realtime WebSocket), Gemini (#58, Gemini Live API), and
-    // ElevenLabs (#60, Scribe realtime) stream live; every batch-only
+    // ElevenLabs (#60, Scribe realtime), and Rev.ai (#61, streaming
+    // WebSocket) stream live; every batch-only mode (local WhisperKit
     // mode (local WhisperKit and the remaining remote providers) does not.
     let (defaults, suite) = makeSuiteDefaults()
     defer { defaults.removePersistentDomain(forName: suite) }
     for mode in STTProviderMode.allCases {
-        let expected = mode == .whistle || mode == .deepgram || mode == .cloudflare || mode == .assemblyai || mode == .speechmatics || mode == .gemini || mode == .elevenlabs
+        let expected = mode == .whistle || mode == .deepgram || mode == .cloudflare || mode == .assemblyai || mode == .speechmatics || mode == .gemini || mode == .elevenlabs || mode == .revai
         let capable = DictationCoordinator.isLiveCapable(providerMode: mode, defaults: defaults)
         assert(
             capable == expected,
