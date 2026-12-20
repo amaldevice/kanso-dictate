@@ -18,17 +18,19 @@ VARIABLES
     coordState,       \* "idle" | "recording" | "transcribing" | "done"
     liveActive,       \* TRUE iff liveLoopTask # nil
     alreadyInserted,  \* TRUE iff live insertion already pasted >= 1 delta into target app
-    engineSwitched,   \* TRUE after setEngine(differentEngine)
+    engineSwitched,   \* TRUE after setEngine(differentEngine) took effect
+    deferredSwitch,   \* TRUE when setEngine(differentEngine) is queued until live insertion finishes
     staleDelivery,    \* TRUE if a cancelled live/batch task delivered after generation bumped
     duplicatePaste    \* TRUE if batch path pasted full transcript after live delta was already inserted
 
-vars == <<coordState, liveActive, alreadyInserted, engineSwitched, staleDelivery, duplicatePaste>>
+vars == <<coordState, liveActive, alreadyInserted, engineSwitched, deferredSwitch, staleDelivery, duplicatePaste>>
 
 Init ==
     /\ coordState = "idle"
     /\ liveActive = FALSE
     /\ alreadyInserted = FALSE
     /\ engineSwitched = FALSE
+    /\ deferredSwitch = FALSE
     /\ staleDelivery = FALSE
     /\ duplicatePaste = FALSE
 
@@ -36,52 +38,58 @@ StartLiveRecording ==
     /\ coordState = "idle"
     /\ coordState' = "recording"
     /\ liveActive' = TRUE
-    /\ UNCHANGED <<alreadyInserted, engineSwitched, staleDelivery, duplicatePaste>>
+    /\ UNCHANGED <<alreadyInserted, engineSwitched, deferredSwitch, staleDelivery, duplicatePaste>>
 
 LiveInsertsDelta ==
     /\ coordState = "recording"
     /\ liveActive = TRUE
     /\ alreadyInserted = FALSE
     /\ alreadyInserted' = TRUE
-    /\ UNCHANGED <<coordState, liveActive, engineSwitched, staleDelivery, duplicatePaste>>
+    /\ UNCHANGED <<coordState, liveActive, engineSwitched, deferredSwitch, staleDelivery, duplicatePaste>>
 
 (*
  * DictationCoordinator.setEngine(newEngine) when identifierChanged:
- * bumps pipelineGeneration, cancels liveLoopTask, calls resetLivePreview()
- * (which drops liveInsertedText), and leaves coordState == .recording.
+ * - If live insertion already pasted text, defer into pendingEngine so the
+ *   batch path never re-pastes the full recording on top of live deltas.
+ * - Otherwise cancel liveLoopTask and continue on the batch path.
  *)
 SwitchEngineDifferent ==
     /\ coordState = "recording"
     /\ liveActive = TRUE
     /\ engineSwitched = FALSE
-    /\ liveActive' = FALSE
-    /\ engineSwitched' = TRUE
+    /\ deferredSwitch = FALSE
+    /\ IF alreadyInserted
+       THEN /\ deferredSwitch' = TRUE
+            /\ UNCHANGED <<liveActive, engineSwitched>>
+       ELSE /\ liveActive' = FALSE
+            /\ engineSwitched' = TRUE
+            /\ UNCHANGED deferredSwitch
     /\ UNCHANGED <<coordState, alreadyInserted, staleDelivery, duplicatePaste>>
 
 StopDictation ==
     /\ coordState = "recording"
     /\ coordState' = "transcribing"
-    /\ UNCHANGED <<liveActive, alreadyInserted, engineSwitched, staleDelivery, duplicatePaste>>
+    /\ UNCHANGED <<liveActive, alreadyInserted, engineSwitched, deferredSwitch, staleDelivery, duplicatePaste>>
 
-(* Finish via live insertion path (only when liveLoopTask is still non-nil). *)
+(* Finish via live insertion path and apply any deferred pendingEngine. *)
 FinishLive ==
     /\ coordState = "transcribing"
     /\ liveActive = TRUE
     /\ coordState' = "done"
     /\ liveActive' = FALSE
-    /\ UNCHANGED <<alreadyInserted, engineSwitched, staleDelivery, duplicatePaste>>
+    /\ engineSwitched' = (engineSwitched \/ deferredSwitch)
+    /\ deferredSwitch' = FALSE
+    /\ UNCHANGED <<alreadyInserted, staleDelivery, duplicatePaste>>
 
 (*
- * Finish via batch path (taken when liveLoopTask == nil after setEngine).
- * Transcribes the FULL recording WAV and delivers it via deliverTranscript(),
- * even if live insertion already pasted part of the same recording.
+ * Finish via batch path (only when liveLoopTask == nil).
  *)
 FinishBatchFullRecording ==
     /\ coordState = "transcribing"
     /\ liveActive = FALSE
     /\ coordState' = "done"
     /\ duplicatePaste' = (duplicatePaste \/ alreadyInserted)
-    /\ UNCHANGED <<liveActive, alreadyInserted, engineSwitched, staleDelivery>>
+    /\ UNCHANGED <<liveActive, alreadyInserted, engineSwitched, deferredSwitch, staleDelivery>>
 
 Done ==
     /\ coordState = "done"

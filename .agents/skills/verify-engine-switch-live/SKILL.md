@@ -13,7 +13,7 @@ Checks whether switching to a different STT provider while live insertion is act
    - *Status at sync commit:* **Holds** (generation-guarded).
 2. **`NoDuplicatePasteAfterEngineSwitch`** — A single recording never pastes the same dictated words twice across a live → batch fallback.
    - *Harm if broken:* User gets duplicated text pasted into their target document.
-   - *Status at sync commit:* **Known finding (fails at sync commit `b9ffeda`)** — `setEngine(_:)` cancels `liveLoopTask` and clears `liveInsertedText`, then `stopDictation()` sees `liveLoopTask == nil` and runs batch transcription on the full WAV recording.
+   - *Status at sync commit:* **Holds** (`setEngine(_:)` defers the switch into `pendingEngine` when live insertion already pasted text, applying it once the live session finishes).
 
 ## Coverage record
 
