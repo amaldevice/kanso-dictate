@@ -17,6 +17,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var deepgramModel: String
     @Published public var cloudflareAccountID: String
     @Published public var cloudflareApiToken: String
+    @Published public var cloudflareLiveModel: String
     @Published public var assemblyaiApiKey: String
     @Published public var assemblyaiModel: String
     @Published public var speechmaticsApiKey: String
@@ -55,6 +56,7 @@ public final class SettingsViewModel: ObservableObject {
         self.deepgramModel = UserDefaults.standard.string(forKey: "deepgram_model") ?? DeepgramSTTConfig.defaultModel
         self.cloudflareAccountID = UserDefaults.standard.string(forKey: "cloudflare_account_id") ?? ""
         self.cloudflareApiToken = UserDefaults.standard.string(forKey: "cloudflare_api_token") ?? ""
+        self.cloudflareLiveModel = UserDefaults.standard.string(forKey: "cloudflare_live_model") ?? CloudflareSTTConfig.defaultLiveModel
         self.assemblyaiApiKey = UserDefaults.standard.string(forKey: "assemblyai_api_key") ?? ""
         self.assemblyaiModel = UserDefaults.standard.string(forKey: "assemblyai_model") ?? AssemblyAISTTConfig.defaultModel
         self.speechmaticsApiKey = UserDefaults.standard.string(forKey: "speechmatics_api_key") ?? ""
@@ -129,6 +131,7 @@ public final class SettingsViewModel: ObservableObject {
         UserDefaults.standard.set(deepgramModel, forKey: "deepgram_model")
         UserDefaults.standard.set(cloudflareAccountID, forKey: "cloudflare_account_id")
         UserDefaults.standard.set(cloudflareApiToken, forKey: "cloudflare_api_token")
+        UserDefaults.standard.set(cloudflareLiveModel, forKey: "cloudflare_live_model")
         UserDefaults.standard.set(assemblyaiApiKey, forKey: "assemblyai_api_key")
         UserDefaults.standard.set(assemblyaiModel, forKey: "assemblyai_model")
         UserDefaults.standard.set(speechmaticsApiKey, forKey: "speechmatics_api_key")
@@ -279,7 +282,15 @@ public struct SettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: viewModel.cloudflareApiToken) { viewModel.save() }
 
-                    Text("Cloud transcription via Cloudflare Workers AI (~$0.0005/min + daily free Neurons). Audio leaves the device, unlike Local mode.")
+                    TextField("Live Model (Deepgram via Cloudflare):", text: $viewModel.cloudflareLiveModel)
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: viewModel.cloudflareLiveModel) { viewModel.save() }
+
+                    Text("Cloud transcription via Cloudflare Workers AI (~$0.0005/min + daily free Neurons). Audio leaves the device, unlike Local mode. Live preview streams Deepgram Nova-3 (@cf/deepgram/nova-3) over Cloudflare's realtime WebSocket route using the Account ID/API Token above — audio leaves the device through Cloudflare's route and is billed per websocket audio minute (~$0.0092/min after the free Neurons pool), separately from batch Whisper pricing. Only nova-3 is supported for live today; another value fails the live session and falls back to the Whisper batch transcription.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Text("Preview vs. paste (decided behaviour): the live preview shows Deepgram Nova-3 text, but on release in preview mode the pasted text comes from Cloudflare Whisper batch (@cf/openai/whisper-large-v3-turbo), so the final wording can differ from what you saw in the preview — the Whisper paste is authoritative. To paste the Deepgram finals directly as you speak instead (no batch paste), enable \"Insert text live into the target app\" — currently under the Whistle provider section above; it is the one global live-insertion toggle for every live-capable provider.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .assemblyai {

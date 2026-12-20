@@ -212,16 +212,29 @@ extension DeepgramSTTEngine: LiveStreamingEngine {
 
     public func makeLiveStreamSession(language: String?) async throws -> any LiveStreamSession {
         let request = try buildLiveRequest(language: language)
+        return try Self.makeLiveSession(request: request, transportFactory: transportFactory)
+    }
+
+    /// Shared live-session construction (#62): builds the push-event
+    /// bridge wired to Deepgram event parsing (`parseLiveEvent`) and the
+    /// Deepgram `CloseStream` close hook for any already-built live
+    /// request. Providers reaching Deepgram models over another route
+    /// (Cloudflare Workers AI) reuse this instead of copying the
+    /// interim→pending / final→committed mapping or stop-flush wiring.
+    /// No terminal-event predicate: after CloseStream the server
+    /// terminates the socket, so the bridge drain completes on
+    /// receive-end. `Metadata` must not be terminal — it is also sent
+    /// at connect time, before any finals.
+    public static func makeLiveSession(
+        request: URLRequest,
+        transportFactory: any WebSocketTransportFactory
+    ) throws -> any LiveStreamSession {
         let transport = try transportFactory.makeTransport(request: request)
         let config = PushEventLiveSessionConfig(
             frameSizeSamples: 16_000,
             parseEvent: Self.parseLiveEvent,
             audioMessages: { [.data($0)] },
             closeMessages: { [.string(Self.closeStreamMessage)] }
-            // No terminal-event predicate: after CloseStream the server
-            // terminates the socket, so the bridge drain completes on
-            // receive-end. `Metadata` must not be terminal — it is also
-            // sent at connect time, before any finals.
         )
         return PushEventLiveSession(transport: transport, config: config)
     }
@@ -236,18 +249,45 @@ extension DeepgramSTTEngine: LiveStreamingEngine {
         guard let key = trimmedKey else {
             throw STTError.httpError(statusCode: 401, message: "Missing Deepgram API key. Paste one from Deepgram Console in Settings.")
         }
-        var components = URLComponents(url: Self.baseLiveURL, resolvingAgainstBaseURL: false)!
-        components.queryItems = [
-            URLQueryItem(name: "model", value: config.model),
+        return Self.buildLiveRequest(
+            baseURL: Self.baseLiveURL,
+            model: config.model,
+            language: language,
+            authorizationHeader: "Token \(key)",
+            timeoutInterval: config.timeoutInterval
+        )
+    }
+
+    /// Parameterized live-request builder shared with the Cloudflare
+    /// Deepgram route (#62): same Deepgram streaming query contract
+    /// (resolved language, smart_format, interim_results, linear16
+    /// 16 kHz), differing only in endpoint, auth header value, and
+    /// model placement — direct Deepgram carries `?model=`, while
+    /// Cloudflare's Workers AI route carries the model in the URL path
+    /// (pass `model: nil` there).
+    public static func buildLiveRequest(
+        baseURL: URL,
+        model: String?,
+        language: String?,
+        authorizationHeader: String,
+        timeoutInterval: TimeInterval
+    ) -> URLRequest {
+        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)!
+        var items: [URLQueryItem] = []
+        if let model, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            items.append(URLQueryItem(name: "model", value: model))
+        }
+        items += [
             URLQueryItem(name: "language", value: Self.resolvedLanguage(language)),
             URLQueryItem(name: "smart_format", value: "true"),
             URLQueryItem(name: "interim_results", value: "true"),
             URLQueryItem(name: "encoding", value: "linear16"),
             URLQueryItem(name: "sample_rate", value: "16000"),
         ]
+        components.queryItems = items
         var request = URLRequest(url: components.url!)
-        request.timeoutInterval = config.timeoutInterval
-        request.setValue("Token \(key)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = timeoutInterval
+        request.setValue(authorizationHeader, forHTTPHeaderField: "Authorization")
         return request
     }
 
