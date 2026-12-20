@@ -90,10 +90,11 @@ public final class SettingsViewModel: ObservableObject {
     /// Cloudflare, AssemblyAI, Speechmatics and Gemini conform today.
     /// The generalized live-insertion toggle is shown exactly then —
     /// availability derives from engine capability, not from a provider
-    /// list maintained in this view. For Remote/Mistral this is
-    /// conditional: the factory builds the live engine only for an
-    /// explicit realtime selection on the Mistral endpoint (see
-    /// `mistralRealtimeModeText`).
+    /// list maintained in this view. For Remote this is conditional:
+    /// the factory builds a live engine only for an explicit realtime
+    /// selection on the Mistral endpoint (see `mistralRealtimeModeText`)
+    /// or a qualifying OpenAI Realtime config (OpenAI endpoint plus a
+    /// realtime-capable transcription model).
     public var isLiveInsertionAvailable: Bool {
         DictationCoordinator.isLiveCapable(providerMode: providerMode)
     }
@@ -295,6 +296,14 @@ public struct SettingsView: View {
                     }
 
                     Text("Supports Groq, OpenAI, Ollama, and self-hosted vLLM endpoints.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Text("Live preview/insertion is available only with OpenAI's own endpoint (https://api.openai.com/v1) and a realtime transcription model (gpt-live-transcribe, gpt-transcribe, gpt-4o-transcribe, or gpt-4o-mini-transcribe). Every other OpenAI-compatible endpoint (Groq, Fireworks, Together, Mistral, self-hosted) — and OpenAI with a batch model such as whisper-1 — is batch-only; dictation works exactly as before. There is no live toggle to enable for those: the live-insertion toggle below appears only when the configuration above qualifies.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+
+                    Text("With a qualifying OpenAI configuration, live streaming sends your audio to OpenAI over a WebSocket (audio leaves the device) and is billed per realtime audio session, separately from batch transcription. Turn detection is off: transcript deltas preview as unconfirmed text while you speak, and on release the audio buffer is committed and OpenAI's completed transcript is the authoritative inserted text (in preview mode the pasted text still comes from the batch transcription for the same provider).")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .gemini {

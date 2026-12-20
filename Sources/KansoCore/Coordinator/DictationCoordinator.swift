@@ -222,6 +222,7 @@ public final class DictationCoordinator: ObservableObject {
                 apiKey: (rawKey?.isEmpty == false) ? rawKey : nil,
                 model: trimmedModel.isEmpty ? "whisper-large-v3-turbo" : trimmedModel
             )
+            let batchEngine = OpenAICompatibleSTTEngine(config: config)
             // Mistral Voxtral Realtime (#57): capability is conditional
             // by construction — only an explicit realtime selection
             // (Settings toggle) on a Mistral endpoint naming a
@@ -237,7 +238,16 @@ public final class DictationCoordinator: ObservableObject {
                MistralRealtimeSTTEngine.isRealtimeModel(realtimeModel) {
                 return MistralRealtimeSTTEngine(config: config, realtimeModel: realtimeModel)
             }
-            return OpenAICompatibleSTTEngine(config: config)
+            // #59: live exposes only for a qualifying OpenAI Realtime
+            // configuration (OpenAI endpoint + realtime-capable
+            // transcription model). The live wrapper conforms to
+            // LiveStreamingEngine — the seam the coordinator and the
+            // Settings toggle gate on — while every other remote
+            // config keeps the plain batch-only engine unchanged.
+            if OpenAIRealtimeTranscription.qualifies(baseURL: config.baseURL, model: config.model) {
+                return OpenAIRealtimeSTTEngine(batchEngine: batchEngine)
+            }
+            return batchEngine
         case .gemini:
             let rawKey = defaults.string(forKey: "gemini_api_key")?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawModel = defaults.string(forKey: "gemini_model") ?? GeminiSTTConfig.defaultModel
