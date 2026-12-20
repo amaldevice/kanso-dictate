@@ -17,10 +17,10 @@ public final class DictationCoordinator: ObservableObject {
     /// in #54: it applies to whichever provider conforms to
     /// `LiveStreamingEngine` (Whistle and Deepgram today), never to a
     /// hardcoded provider. Default off.
-    public static let liveInsertionEnabledDefaultsKey = "live_insertion_enabled"
+    public nonisolated static let liveInsertionEnabledDefaultsKey = "live_insertion_enabled"
     /// Whistle-era key (`whistle_live_insertion_enabled`), read only as a
     /// migration fallback by `resolvedLiveInsertionEnabled(defaults:)`.
-    public static let legacyWhistleLiveInsertionEnabledDefaultsKey = "whistle_live_insertion_enabled"
+    public nonisolated static let legacyWhistleLiveInsertionEnabledDefaultsKey = "whistle_live_insertion_enabled"
 
     /// Resolves the live-insertion preference: the generalized key wins
     /// when present, otherwise the legacy Whistle-era value is preserved,
