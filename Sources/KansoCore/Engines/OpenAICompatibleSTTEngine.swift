@@ -63,6 +63,31 @@ public final class OpenAICompatibleSTTEngine: SpeechToTextEngine, @unchecked Sen
         self.session = session
     }
 
+    /// Response format by model family (#75): OpenAI gpt
+    /// transcription/realtime models reject `verbose_json` on
+    /// `/v1/audio/transcriptions` and take plain `json`; every other
+    /// model (whisper-1, Groq/Fireworks/etc.) keeps `verbose_json`.
+    public static func responseFormat(for model: String) -> String {
+        let normalized = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized.contains("transcribe") || normalized == "gpt-realtime-whisper" {
+            return "json"
+        }
+        return "verbose_json"
+    }
+
+    /// Same engine (session included) with a different model.
+    func replacingModel(_ model: String) -> OpenAICompatibleSTTEngine {
+        OpenAICompatibleSTTEngine(
+            config: OpenAICompatibleConfig(
+                baseURL: config.baseURL,
+                apiKey: config.apiKey,
+                model: model,
+                timeoutInterval: config.timeoutInterval
+            ),
+            session: session
+        )
+    }
+
     /// Resolves the canonical full transcription endpoint URL.
     public var endpointURL: URL {
         let path = config.baseURL.absoluteString
@@ -105,8 +130,8 @@ public final class OpenAICompatibleSTTEngine: SpeechToTextEngine, @unchecked Sen
         // 1. Model field
         appendFormField(name: "model", value: config.model)
 
-        // 2. Response format
-        appendFormField(name: "response_format", value: "verbose_json")
+        // 2. Response format (by model family, #75)
+        appendFormField(name: "response_format", value: Self.responseFormat(for: config.model))
 
         // 3. Optional Language
         if let language = language, !language.isEmpty {
