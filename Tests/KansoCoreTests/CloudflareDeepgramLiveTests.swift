@@ -225,7 +225,9 @@ private final class CloudflareFakeTransport: WebSocketTransport, @unchecked Send
                 if state.cancelled {
                     failure = STTError.networkError("transport cancelled")
                 } else if state.serverClosed {
-                    failure = STTError.networkError("socket closed by server")
+                    // Clean close (the production normal-close
+                    // signal): CancellationError completes the drain.
+                    failure = CancellationError()
                 } else if !state.buffered.isEmpty {
                     immediate = state.buffered.removeFirst()
                 } else {
@@ -278,6 +280,8 @@ private final class CloudflareFakeTransport: WebSocketTransport, @unchecked Send
         waiter?.resume(returning: message)
     }
 
+    /// Clean server termination after CloseStream (drain-complete):
+    /// pending receives get `CancellationError`.
     func simulateServerClose() {
         var receiveWaiters: [CheckedContinuation<WebSocketMessage, Error>] = []
         box.withLock { state in
@@ -285,8 +289,7 @@ private final class CloudflareFakeTransport: WebSocketTransport, @unchecked Send
             receiveWaiters = state.receiveWaiters
             state.receiveWaiters = []
         }
-        let error = STTError.networkError("socket closed by server")
-        receiveWaiters.forEach { $0.resume(throwing: error) }
+        receiveWaiters.forEach { $0.resume(throwing: CancellationError()) }
     }
 
     func failConnect(with error: Error) {

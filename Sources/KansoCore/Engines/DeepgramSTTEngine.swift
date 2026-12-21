@@ -234,7 +234,10 @@ extension DeepgramSTTEngine: LiveStreamingEngine {
             frameSizeSamples: 16_000,
             parseEvent: Self.parseLiveEvent,
             audioMessages: { [.data($0)] },
-            closeMessages: { [.string(Self.closeStreamMessage)] }
+            closeMessages: { [.string(Self.closeStreamMessage)] },
+            // Server socket-close after CloseStream is the documented
+            // drain-complete signal (no terminal event exists, #73).
+            socketCloseCompletesDrain: true
         )
         return PushEventLiveSession(transport: transport, config: config)
     }

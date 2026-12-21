@@ -23,6 +23,8 @@ func runGeminiLiveTests() async throws {
     print("✔ Gemini live PCM16 subdivision + MIME verified")
     try await testGeminiLiveFinalAfterRelease()
     print("✔ Gemini live final-after-release activityEnd/audioStreamEnd drain verified")
+    try await testGeminiLiveInputTranscriptionAfterTurnCompleteWithinSettle()
+    print("✔ Gemini inputTranscription after turnComplete within settle window (#76) verified")
     try await testGeminiLiveErrorEventSurfaces()
     print("✔ Gemini live error event surfacing verified")
     try await testGeminiLiveMidStreamClosure()
@@ -281,7 +283,7 @@ private final class GeminiFakeTransport: WebSocketTransport, @unchecked Sendable
                 } else if state.cancelled {
                     failure = STTError.networkError("transport cancelled")
                 } else if state.serverClosed {
-                    failure = STTError.networkError("socket closed by server")
+                    failure = WebSocketAbnormalCloseError(closeCode: 1006)
                 } else if !state.buffered.isEmpty {
                     immediate = state.buffered.removeFirst()
                 } else {
@@ -344,7 +346,7 @@ private final class GeminiFakeTransport: WebSocketTransport, @unchecked Sendable
             receiveWaiters = state.receiveWaiters
             state.receiveWaiters = []
         }
-        let error = STTError.networkError("socket closed by server")
+        let error = WebSocketAbnormalCloseError(closeCode: 1006)
         receiveWaiters.forEach { $0.resume(throwing: error) }
     }
 
@@ -699,6 +701,41 @@ private func testGeminiLiveFinalAfterRelease() async throws {
     // Idempotent: a second stop redelivers nothing.
     let again = try await session.stop()
     assert(again == LiveStreamStep.empty, "Second stop must return empty, got \(again)")
+}
+
+private func testGeminiLiveInputTranscriptionAfterTurnCompleteWithinSettle() async throws {
+    let (session, transport, _, _) = try await makeGeminiSession()
+    try await session.waitUntilOpen()
+    _ = try await session.process(chunk: [0.1, 0.2, 0.3])
+
+    let finished = LockedBox(false)
+    let stopTask = Task { () -> Result<LiveStreamStep, Error> in
+        let result: Result<LiveStreamStep, Error>
+        do { result = .success(try await session.stop()) }
+        catch { result = .failure(error) }
+        finished.withLock { $0 = true }
+        return result
+    }
+    let sawStreamEnd = await gmPollUntil { transport.sentMessages.contains(expectedAudioStreamEndMessage) }
+    assert(sawStreamEnd, "Release must send the audioStreamEnd signal")
+
+    // turnComplete can arrive just before a delayed inputTranscription
+    // final in a separate message (#76): stop must settle briefly
+    // instead of completing at turnComplete and dropping the final.
+    let terminalAt = Date()
+    transport.deliver(geminiTurnCompleteMessage)
+    try? await Task.sleep(nanoseconds: 200_000_000)
+    assert(!finished.value, "Stop must not complete at turnComplete; settle window must hold it open")
+    transport.deliver(geminiFinalMessage("late words"))
+
+    let result = await stopTask.value
+    guard case .success(let flushed) = result else {
+        assertionFailure("Stop within settle window must succeed, got \(result)")
+        return
+    }
+    assert(flushed.committedDelta == "late words", "Delayed inputTranscription within settle must be included, got [\(flushed.committedDelta)]")
+    let elapsed = Date().timeIntervalSince(terminalAt)
+    assert(elapsed >= 1.4, "Stop must complete only after the settle window, took \(elapsed)s")
 }
 
 // MARK: - Failures

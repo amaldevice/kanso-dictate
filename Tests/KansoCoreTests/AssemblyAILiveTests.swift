@@ -120,7 +120,7 @@ private func stopAssemblyAISession(
 ) async {
     let task = Task { try? await session.stop() }
     _ = await aaiPollUntil { transport.sentMessages.contains(aaiExpectedTerminate) }
-    transport.simulateServerClose()
+    transport.simulateCleanServerClose()
     _ = await task.value
 }
 
@@ -188,6 +188,7 @@ private final class AssemblyAIFakeTransport: WebSocketTransport, @unchecked Send
         var opened = false
         var cancelled = false
         var serverClosed = false
+        var abnormalServerClose = false
         var sent: [WebSocketMessage] = []
         var buffered: [WebSocketMessage] = []
         var receiveWaiters: [CheckedContinuation<WebSocketMessage, Error>] = []
@@ -250,7 +251,12 @@ private final class AssemblyAIFakeTransport: WebSocketTransport, @unchecked Send
                 if state.cancelled {
                     failure = STTError.networkError("transport cancelled")
                 } else if state.serverClosed {
-                    failure = STTError.networkError("socket closed by server")
+                    // Clean close surfaces as CancellationError (the
+                    // production transport's normal-close signal); an
+                    // abnormal drop as WebSocketAbnormalCloseError.
+                    failure = state.abnormalServerClose
+                        ? WebSocketAbnormalCloseError(closeCode: 1006)
+                        : CancellationError()
                 } else if !state.buffered.isEmpty {
                     immediate = state.buffered.removeFirst()
                 } else {
@@ -303,14 +309,29 @@ private final class AssemblyAIFakeTransport: WebSocketTransport, @unchecked Send
         waiter?.resume(returning: message)
     }
 
-    func simulateServerClose() {
+    /// Clean server termination after Terminate (drain-complete):
+    /// pending receives get `CancellationError`.
+    func simulateCleanServerClose() {
+        simulateServerClose(abnormal: false)
+    }
+
+    /// Abnormal mid-stream drop: pending receives get
+    /// `WebSocketAbnormalCloseError`.
+    func simulateAbnormalServerClose() {
+        simulateServerClose(abnormal: true)
+    }
+
+    private func simulateServerClose(abnormal: Bool) {
         var receiveWaiters: [CheckedContinuation<WebSocketMessage, Error>] = []
         box.withLock { state in
             state.serverClosed = true
+            state.abnormalServerClose = abnormal
             receiveWaiters = state.receiveWaiters
             state.receiveWaiters = []
         }
-        let error = STTError.networkError("socket closed by server")
+        let error: Error = abnormal
+            ? WebSocketAbnormalCloseError(closeCode: 1006)
+            : CancellationError()
         receiveWaiters.forEach { $0.resume(throwing: error) }
     }
 
@@ -583,7 +604,7 @@ private func testAssemblyAILiveFinalAfterRelease() async throws {
     transport.deliver(aaiTurnMessage(transcript: "tail words", endOfTurn: true))
     _ = await aaiPollPeek(session) { $0.committedDelta == "tail words" }
     transport.deliver(aaiTerminationMessage)
-    transport.simulateServerClose()
+    transport.simulateCleanServerClose()
 
     let flushed = try await stopTask.value
     assert(flushed.committedDelta == "tail words", "Stop flush must return the drained final Turn, got [\(flushed.committedDelta)]")
@@ -687,7 +708,7 @@ private func testAssemblyAILiveErrorEventsAndClosures() async throws {
 
     transport2.deliver(aaiTurnMessage(transcript: "before close", endOfTurn: true))
     _ = await aaiPollPeek(session2) { $0.committedDelta == "before close" }
-    transport2.simulateServerClose()
+    transport2.simulateAbnormalServerClose()
 
     surfaced = nil
     for _ in 0..<100 {
@@ -978,7 +999,7 @@ private func testAssemblyAICoordinatorPreviewBatchPaste() async {
 
     coordinator.stopDictation()
     _ = await aaiCoordinatorPollUntil { transport.sentMessages.contains(aaiExpectedTerminate) }
-    transport.simulateServerClose()
+    transport.simulateCleanServerClose()
     await aaiCoordinatorPollUntil { coordinator.state == .idle }
 
     assert(coordinator.state == .idle, "Preview cycle should finish at .idle, got \(coordinator.state)")
@@ -1037,7 +1058,7 @@ private func testAssemblyAICoordinatorLiveInsertion() async {
     coordinator.stopDictation()
     _ = await aaiCoordinatorPollUntil { transport.sentMessages.contains(aaiExpectedTerminate) }
     transport.deliver(aaiTurnMessage(transcript: " Please.", endOfTurn: true))
-    transport.simulateServerClose()
+    transport.simulateCleanServerClose()
     await aaiCoordinatorPollUntil { coordinator.state == .idle }
 
     assert(coordinator.state == .idle, "Insertion cycle should finish at .idle, got \(coordinator.state)")

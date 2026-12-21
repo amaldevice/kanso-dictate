@@ -25,6 +25,8 @@ func runElevenLabsLiveTests() async throws {
     print("✔ ElevenLabs recorded commits reconstruct committed transcript exactly verified")
     try await testElevenLabsLiveFinalAfterRelease()
     print("✔ ElevenLabs final-after-release commit/drain verified")
+    try await testElevenLabsLiveSecondCommitWithinSettleWindow()
+    print("✔ ElevenLabs second commit within settle window (#76) verified")
     try await testElevenLabsLivePreOpenBuffering()
     print("✔ ElevenLabs pre-open audio buffering verified")
     try await testElevenLabsLiveUnknownMalformedAndErrorEvents()
@@ -126,7 +128,8 @@ private func stopElevenLabsSession(
 ) async {
     let task = Task { try? await session.stop() }
     _ = await elPollUntil { elSentAudioChunks(transport).contains(where: elIsCommitChunk) }
-    transport.simulateServerClose()
+    // Clean server-side termination: receive-end completes the drain.
+    transport.simulateCleanServerClose()
     _ = await task.value
 }
 
@@ -209,6 +212,7 @@ private final class ElevenLabsFakeTransport: WebSocketTransport, @unchecked Send
         var opened = false
         var cancelled = false
         var serverClosed = false
+        var abnormalServerClose = false
         var cancelCount = 0
         var sent: [WebSocketMessage] = []
         var buffered: [WebSocketMessage] = []
@@ -279,7 +283,12 @@ private final class ElevenLabsFakeTransport: WebSocketTransport, @unchecked Send
                 } else if state.cancelled {
                     failure = STTError.networkError("transport cancelled")
                 } else if state.serverClosed {
-                    failure = STTError.networkError("socket closed by server")
+                    // Clean close surfaces as CancellationError (the
+                    // production transport's normal-close signal); an
+                    // abnormal drop as WebSocketAbnormalCloseError.
+                    failure = state.abnormalServerClose
+                        ? WebSocketAbnormalCloseError(closeCode: 1006)
+                        : CancellationError()
                 } else if !state.buffered.isEmpty {
                     immediate = state.buffered.removeFirst()
                 } else {
@@ -333,14 +342,29 @@ private final class ElevenLabsFakeTransport: WebSocketTransport, @unchecked Send
         waiter?.resume(returning: message)
     }
 
-    func simulateServerClose() {
+    /// Abnormal server-side drop (no close frame): pending receives
+    /// get `WebSocketAbnormalCloseError`.
+    func simulateAbnormalServerClose() {
+        simulateServerClose(abnormal: true)
+    }
+
+    /// Clean server termination ending the session: pending
+    /// receives get `CancellationError`.
+    func simulateCleanServerClose() {
+        simulateServerClose(abnormal: false)
+    }
+
+    private func simulateServerClose(abnormal: Bool) {
         var receiveWaiters: [CheckedContinuation<WebSocketMessage, Error>] = []
         box.withLock { state in
             state.serverClosed = true
+            state.abnormalServerClose = abnormal
             receiveWaiters = state.receiveWaiters
             state.receiveWaiters = []
         }
-        let error = STTError.networkError("socket closed by server")
+        let error: Error = abnormal
+            ? WebSocketAbnormalCloseError(closeCode: 1006)
+            : CancellationError()
         receiveWaiters.forEach { $0.resume(throwing: error) }
     }
 
@@ -719,6 +743,42 @@ private func testElevenLabsLiveFinalAfterRelease() async throws {
     assert(again == LiveStreamStep.empty, "Second stop must return empty, got \(again)")
 }
 
+private func testElevenLabsLiveSecondCommitWithinSettleWindow() async throws {
+    let (session, transport, _, _) = try await makeElevenLabsSession()
+    try await session.waitUntilOpen()
+    _ = try await session.process(chunk: [0.1, 0.2, 0.3])
+
+    let finished = LockedBox(false)
+    let stopTask = Task { () -> Result<LiveStreamStep, Error> in
+        let result: Result<LiveStreamStep, Error>
+        do { result = .success(try await session.stop()) }
+        catch { result = .failure(error) }
+        finished.withLock { $0 = true }
+        return result
+    }
+    let sawCommit = await elPollUntil { elSentAudioChunks(transport).contains(where: elIsCommitChunk) }
+    assert(sawCommit, "Release must send the final commit chunk")
+
+    // First post-close commit is the terminal signal, but an earlier
+    // in-flight VAD commit may still land right behind it (#76): stop
+    // must settle briefly instead of completing at the first commit.
+    let terminalAt = Date()
+    transport.deliver(elCommittedMessage("first"))
+    _ = await elPollPeek(session) { $0.committedDelta == "first" }
+    try? await Task.sleep(nanoseconds: 200_000_000)
+    assert(!finished.value, "Stop must not complete at the first commit; settle window must hold it open")
+    transport.deliver(elCommittedMessage("second"))
+
+    let result = await stopTask.value
+    guard case .success(let flushed) = result else {
+        assertionFailure("Stop within settle window must succeed, got \(result)")
+        return
+    }
+    assert(flushed.committedDelta == "first second", "Second commit within settle must be included, got [\(flushed.committedDelta)]")
+    let elapsed = Date().timeIntervalSince(terminalAt)
+    assert(elapsed >= 1.4, "Stop must complete only after the settle window, took \(elapsed)s")
+}
+
 private func testElevenLabsLivePreOpenBuffering() async throws {
     let (session, transport, _, _) = try await makeElevenLabsSession(opened: false)
 
@@ -786,7 +846,7 @@ private func testElevenLabsLiveMidStreamClosureAndConnectFailure() async throws 
         transport.deliver(elCommittedMessage("before close"))
         _ = await elPollPeek(session) { $0.committedDelta == "before close" }
 
-        transport.simulateServerClose()
+        transport.simulateAbnormalServerClose()
         var surfaced: Error?
         for _ in 0..<100 {
             do { _ = try await session.process(chunk: [0.1]) }

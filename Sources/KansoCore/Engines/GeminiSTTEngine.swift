@@ -302,7 +302,11 @@ extension GeminiSTTEngine: LiveStreamingEngine {
             isTerminalEvent: Self.isTerminalLiveEvent,
             // Audio waits for `setupComplete`: the server must have
             // applied the setup (model/VAD) before any audio.
-            requiresSetupComplete: true
+            requiresSetupComplete: true,
+            // A delayed inputTranscription can follow turnComplete in
+            // a separate message; settle briefly so it lands before
+            // stop completes (#76).
+            terminalSettleInterval: 1.5
         )
         return PushEventLiveSession(transport: transport, config: config)
     }

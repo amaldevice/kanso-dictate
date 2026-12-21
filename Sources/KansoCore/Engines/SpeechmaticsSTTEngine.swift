@@ -3,10 +3,15 @@ import Foundation
 /// Configuration for the Speechmatics batch Remote STT Engine.
 public struct SpeechmaticsSTTConfig: Sendable, Equatable {
     public static let defaultModel = "enhanced"
+    /// Single source for the live default language (#74): used only
+    /// where a language is required (the enhanced operating point);
+    /// `init` normalizes `defaultLanguage` against it.
+    public static let defaultLiveLanguage = "en"
     public static let baseJobsURL = URL(string: "https://asr.api.speechmatics.com/v2/jobs")!
 
     public let apiKey: String?
     public let model: String
+    public let defaultLanguage: String
     public let timeoutInterval: TimeInterval
     public let pollInterval: TimeInterval
     public let maxPollAttempts: Int
@@ -14,12 +19,15 @@ public struct SpeechmaticsSTTConfig: Sendable, Equatable {
     public init(
         apiKey: String? = nil,
         model: String = defaultModel,
+        defaultLanguage: String = defaultLiveLanguage,
         timeoutInterval: TimeInterval = 30.0,
         pollInterval: TimeInterval = 1.0,
         maxPollAttempts: Int = 60
     ) {
         self.apiKey = apiKey
         self.model = model
+        let trimmedDefault = defaultLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.defaultLanguage = trimmedDefault.isEmpty ? Self.defaultLiveLanguage : trimmedDefault
         self.timeoutInterval = timeoutInterval
         self.pollInterval = pollInterval
         self.maxPollAttempts = maxPollAttempts
@@ -226,21 +234,38 @@ extension SpeechmaticsSTTEngine: LiveStreamingEngine {
     /// to the nearest region).
     public static let baseLiveURL = URL(string: "wss://global.rt.speechmatics.com/v2")!
 
+    /// Legacy static form of the graceful end-of-audio signal, without
+    /// a sequence number. Retained as public API (#74); the live path
+    /// uses `makeEndOfStreamMessage(lastSeqNo:)` below.
+    public static let endOfStreamMessage = "{\"message\":\"EndOfStream\"}"
+
     /// Speechmatics' graceful end-of-audio signal: sent on release; the
     /// server flushes remaining finals and answers `EndOfTranscript`,
-    /// which (`isTerminalLiveEvent`) completes the bridge drain.
-    public static let endOfStreamMessage = "{\"message\":\"EndOfStream\"}"
+    /// which (`isTerminalLiveEvent`) completes the bridge drain. Carries
+    /// `last_seq_no` = count of transmitted binary AddAudio frames so
+    /// the server can flush the trailing transcript (#74).
+    public static func makeEndOfStreamMessage(lastSeqNo: Int) -> String {
+        let data = try! JSONSerialization.data(
+            withJSONObject: ["message": "EndOfStream", "last_seq_no": max(0, lastSeqNo)],
+            options: [.sortedKeys]
+        )
+        return String(decoding: data, as: UTF8.self)
+    }
 
     public func makeLiveStreamSession(language: String?) async throws -> any LiveStreamSession {
         let request = try buildLiveRequest(language: language)
         let startMessage = try buildStartRecognitionMessage(language: language)
         let transport = try transportFactory.makeTransport(request: request)
+        let frameCounter = SpeechmaticsAudioFrameCounter()
         let config = PushEventLiveSessionConfig(
             frameSizeSamples: 16_000,
             parseEvent: Self.parseLiveEvent,
             audioMessages: { [.data($0)] },
+            // Count only successfully transmitted frames (#74), so
+            // last_seq_no never includes a failed send.
+            didSendFrame: { frameCounter.increment() },
             onOpenMessages: { [.string(startMessage)] },
-            closeMessages: { [.string(Self.endOfStreamMessage)] },
+            closeMessages: { [.string(Self.makeEndOfStreamMessage(lastSeqNo: frameCounter.current))] },
             isTerminalEvent: Self.isTerminalLiveEvent
         )
         return PushEventLiveSession(transport: transport, config: config)
@@ -268,8 +293,11 @@ extension SpeechmaticsSTTEngine: LiveStreamingEngine {
     /// the socket opens, before any binary audio: raw PCM s16le
     /// 16 kHz audio format, and a transcription config built from the
     /// existing settings exactly like batch (`operating_point` = the
-    /// configured model; `language` only when one is configured, so
-    /// detection is the default). `enable_partials` turns on the
+    /// configured model; `language` = the trimmed supplied language
+    /// when present, else `config.defaultLanguage` only for the
+    /// enhanced operating point — which requires a valid realtime
+    /// language — and omitted otherwise, preserving auto-detect
+    /// (#74)). `enable_partials` turns on the
     /// `AddPartialTranscript` stream the live preview renders.
     public func buildStartRecognitionMessage(language: String?) throws -> String {
         guard !trimmedModel.isEmpty else {
@@ -279,9 +307,14 @@ extension SpeechmaticsSTTEngine: LiveStreamingEngine {
             "operating_point": trimmedModel,
             "enable_partials": true,
         ]
-        if let language {
-            let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { transcription["language"] = trimmed }
+        let supplied = language?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let supplied, !supplied.isEmpty {
+            transcription["language"] = supplied
+        } else if trimmedModel.caseInsensitiveCompare(SpeechmaticsSTTConfig.defaultModel) == .orderedSame {
+            // Enhanced requires a language; the config already
+            // normalized its default (single-source
+            // `defaultLiveLanguage`) in init.
+            transcription["language"] = config.defaultLanguage
         }
         let object: [String: Any] = [
             "message": "StartRecognition",
@@ -353,5 +386,21 @@ extension SpeechmaticsSTTEngine: LiveStreamingEngine {
         default:
             return .ignored
         }
+    }
+}
+
+/// Per-session count of transmitted binary AddAudio frames, read at
+/// close to build `EndOfStream.last_seq_no` (#74). Lock-guarded since
+/// the bridge invokes the audio/close closures from its send path.
+private final class SpeechmaticsAudioFrameCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func increment() {
+        lock.withLock { count += 1 }
+    }
+
+    var current: Int {
+        lock.withLock { count }
     }
 }
