@@ -175,15 +175,22 @@ public final class URLSessionWebSocketTransport: WebSocketTransport, @unchecked 
         } catch let error as STTError {
             throw error
         } catch {
-            // Classify by the recorded close outcome when there is
+            // Local `cancel()` always maps to `CancellationError`
+            // (so `task.cancel(with: .normalClosure)` is not
+            // confused with a server-initiated close). Otherwise
+            // classify by the recorded close outcome when there is
             // one: a normal/going-away close is the clean
-            // end-of-stream signal (`CancellationError`, which the
-            // bridge treats as receive-end without latching); any
+            // end-of-stream signal (`CancellationError`); any
             // other recorded code — including `.invalidConnection`
             // (no handshake/close frame) — is abnormal and carries
             // its raw value. No recorded close (failure without a
             // delegate callback) keeps the plain network mapping.
-            let recorded: URLSessionWebSocketTask.CloseCode? = lock.withLock { recordedCloseCode }
+            let (isCancelled, recorded): (Bool, URLSessionWebSocketTask.CloseCode?) = lock.withLock {
+                (cancelled, recordedCloseCode)
+            }
+            if isCancelled {
+                throw CancellationError()
+            }
             if let recorded {
                 if recorded == .normalClosure || recorded == .goingAway {
                     throw CancellationError()

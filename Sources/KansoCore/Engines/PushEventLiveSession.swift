@@ -32,11 +32,10 @@ public struct PushEventLiveSessionConfig: Sendable {
     public var frameSizeSamples: Int
     /// Bounded wait in `stop()` for post-close finals / terminal event.
     public var stopTimeout: TimeInterval
-    /// Bounded wait for the setup acknowledgement when
-    /// `requiresSetupComplete` is true; measured from socket open via
-    /// the injected clock — or, if the socket never opens, from
-    /// session start, so a hung connection phase is covered too.
-    /// Expiry latches a network error.
+    /// Bounded wait for connection plus setup acknowledgement when
+    /// `requiresSetupComplete` is true; measured from session start
+    /// via the injected clock as a single combined deadline. Expiry
+    /// latches a network error.
     public var setupTimeout: TimeInterval
     /// Parses one transport message into a transcript event. Throwing
     /// surfaces as `STTError.decodingError` (unless the error already is
@@ -160,7 +159,7 @@ private actor PushEventBridgeState {
     private var stopClaimed = false
     private var stopFinished = false
     private var terminalSeen = false
-    private var terminalSeenAt: TimeInterval?
+    private var settleAnchorAt: TimeInterval?
     private var receiveEnded = false
     private var transportCancelClaimed = false
 
@@ -209,8 +208,8 @@ private actor PushEventBridgeState {
 
     var isDrainComplete: Bool {
         if receiveEnded { return true }
-        guard terminalSeen, let terminalSeenAt else { return false }
-        return clock() >= terminalSeenAt + terminalSettleInterval
+        guard terminalSeen, let settleAnchorAt else { return false }
+        return clock() >= settleAnchorAt + terminalSettleInterval
     }
 
     // MARK: Outbound audio
@@ -232,17 +231,13 @@ private actor PushEventBridgeState {
         sentThrough >= seq
     }
 
-    /// True when a setup-gated provider's setup acknowledgement never
-    /// arrived within `timeout`: measured from socket open once open,
-    /// and from session start (`startedAt`) while the socket has not
-    /// opened yet, so the connection phase is covered too (#72).
+    /// True when a setup-gated provider's connection + setup
+    /// acknowledgement never completed within `timeout`, measured
+    /// from session start (`startedAt`) as one combined monotonic
+    /// deadline (#72).
     func setupTimeoutExpired(_ timeout: TimeInterval) -> Bool {
         guard requiresSetupComplete, !setupCompleteSeen, failure == nil else { return false }
-        let now = clock()
-        if socketOpen, let socketOpenedAt {
-            return now - socketOpenedAt > timeout
-        }
-        return !socketOpen && now - startedAt > timeout
+        return clock() - startedAt > timeout
     }
 
     func claimFlush() -> Bool {
@@ -326,7 +321,7 @@ private actor PushEventBridgeState {
                 // extend the drain instead of being cut off by a
                 // window anchored only at the terminal. The overall
                 // stop timeout still bounds the wait.
-                terminalSeenAt = clock()
+                settleAnchorAt = clock()
             }
             if !text.isEmpty {
                 committedQueue.append(text)
@@ -338,8 +333,8 @@ private actor PushEventBridgeState {
     }
 
     func markTerminal() {
-        if terminalSeenAt == nil {
-            terminalSeenAt = clock()
+        if settleAnchorAt == nil {
+            settleAnchorAt = clock()
         }
         terminalSeen = true
     }
@@ -738,11 +733,17 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
             } catch {
                 if Task.isCancelled { break }
                 if error is CancellationError {
-                    // Clean socket close (the production transport
-                    // maps normal/going-away closes to
-                    // CancellationError): end the loop without
-                    // latching; `markReceiveEnded` below completes
-                    // any drain.
+                    // Clean socket close (normal/going-away): legitimate
+                    // drain end after a terminal event, for
+                    // `socketCloseCompletesDrain` providers while
+                    // stopping, or after our own cancel. Otherwise (a
+                    // clean close before a terminal event on a
+                    // terminal-event provider, or mid-session) latch so
+                    // `stop()` does not silently return a truncated
+                    // transcript (#73).
+                    await state.latchTransportFailure(
+                        .networkError("WebSocket closed before session completed")
+                    )
                     break
                 }
                 if error is WebSocketAbnormalCloseError {

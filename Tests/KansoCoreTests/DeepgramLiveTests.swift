@@ -100,7 +100,7 @@ private func stopDeepgramSession(
 ) async {
     let task = Task { try? await session.stop() }
     _ = await dgPollUntil { transport.sentMessages.contains(expectedCloseStreamMessage) }
-    transport.simulateServerClose()
+    transport.simulateCleanServerClose()
     _ = await task.value
 }
 
@@ -292,7 +292,7 @@ private final class DeepgramFakeTransport: WebSocketTransport, @unchecked Sendab
     /// Mimics the server cleanly terminating the connection after the
     /// close hook (the drain-complete signal): pending receives get
     /// `CancellationError`, further sends fail.
-    func simulateServerClose() {
+    func simulateCleanServerClose() {
         simulateServerClose(abnormal: false)
     }
 
@@ -518,7 +518,7 @@ private func testDeepgramLiveRecordedFinalsReconstructExactly() async throws {
     assert(sawClose, "Release must send Deepgram's CloseStream signal")
     transport.deliver(deepgramResultsMessage(transcript: "Thank you.", isFinal: true))
     _ = await dgPollPeek(session) { $0.committedDelta == "Thank you." }
-    transport.simulateServerClose()
+    transport.simulateCleanServerClose()
     let flushed = try await stopTask.value
     assert(flushed.committedDelta == "Thank you.", "Flush mismatch: [\(flushed.committedDelta)]")
 
@@ -585,7 +585,7 @@ private func testDeepgramLiveFinalAfterRelease() async throws {
     transport.deliver(deepgramResultsMessage(transcript: "tail words", isFinal: true))
     let peeked = await dgPollPeek(session) { $0.committedDelta == "tail words" }
     assert(peeked.committedDelta == "tail words", "Post-close final must be buffered for the flush, got [\(peeked.committedDelta)]")
-    transport.simulateServerClose()
+    transport.simulateCleanServerClose()
 
     let flushed = try await stopTask.value
     assert(flushed.committedDelta == "tail words", "Stop flush must return the drained final, got [\(flushed.committedDelta)]")

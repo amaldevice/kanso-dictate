@@ -120,7 +120,7 @@ private func stopAssemblyAISession(
 ) async {
     let task = Task { try? await session.stop() }
     _ = await aaiPollUntil { transport.sentMessages.contains(aaiExpectedTerminate) }
-    transport.simulateServerClose()
+    transport.simulateCleanServerClose()
     _ = await task.value
 }
 
@@ -311,7 +311,7 @@ private final class AssemblyAIFakeTransport: WebSocketTransport, @unchecked Send
 
     /// Clean server termination after Terminate (drain-complete):
     /// pending receives get `CancellationError`.
-    func simulateServerClose() {
+    func simulateCleanServerClose() {
         simulateServerClose(abnormal: false)
     }
 
@@ -604,7 +604,7 @@ private func testAssemblyAILiveFinalAfterRelease() async throws {
     transport.deliver(aaiTurnMessage(transcript: "tail words", endOfTurn: true))
     _ = await aaiPollPeek(session) { $0.committedDelta == "tail words" }
     transport.deliver(aaiTerminationMessage)
-    transport.simulateServerClose()
+    transport.simulateCleanServerClose()
 
     let flushed = try await stopTask.value
     assert(flushed.committedDelta == "tail words", "Stop flush must return the drained final Turn, got [\(flushed.committedDelta)]")
@@ -999,7 +999,7 @@ private func testAssemblyAICoordinatorPreviewBatchPaste() async {
 
     coordinator.stopDictation()
     _ = await aaiCoordinatorPollUntil { transport.sentMessages.contains(aaiExpectedTerminate) }
-    transport.simulateServerClose()
+    transport.simulateCleanServerClose()
     await aaiCoordinatorPollUntil { coordinator.state == .idle }
 
     assert(coordinator.state == .idle, "Preview cycle should finish at .idle, got \(coordinator.state)")
@@ -1058,7 +1058,7 @@ private func testAssemblyAICoordinatorLiveInsertion() async {
     coordinator.stopDictation()
     _ = await aaiCoordinatorPollUntil { transport.sentMessages.contains(aaiExpectedTerminate) }
     transport.deliver(aaiTurnMessage(transcript: " Please.", endOfTurn: true))
-    transport.simulateServerClose()
+    transport.simulateCleanServerClose()
     await aaiCoordinatorPollUntil { coordinator.state == .idle }
 
     assert(coordinator.state == .idle, "Insertion cycle should finish at .idle, got \(coordinator.state)")

@@ -344,7 +344,7 @@ private final class ElevenLabsFakeTransport: WebSocketTransport, @unchecked Send
 
     /// Abnormal server-side drop (no close frame): pending receives
     /// get `WebSocketAbnormalCloseError`.
-    func simulateServerClose() {
+    func simulateAbnormalServerClose() {
         simulateServerClose(abnormal: true)
     }
 
@@ -846,7 +846,7 @@ private func testElevenLabsLiveMidStreamClosureAndConnectFailure() async throws 
         transport.deliver(elCommittedMessage("before close"))
         _ = await elPollPeek(session) { $0.committedDelta == "before close" }
 
-        transport.simulateServerClose()
+        transport.simulateAbnormalServerClose()
         var surfaced: Error?
         for _ in 0..<100 {
             do { _ = try await session.process(chunk: [0.1]) }

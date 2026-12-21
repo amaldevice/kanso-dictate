@@ -31,10 +31,12 @@ func runLivePushBridgeTests() async throws {
     print("✔ Push bridge superseded-session guard verified")
     try await testPushBridgeSetupTimeout()
     try await testPushBridgeSetupTimeoutBeforeOpen()
+    try await testPushBridgeSetupTimeoutCombinedDeadline()
     try await testPushBridgeSetupCompleteBeforeDeadline()
     print("✔ Push bridge setup-ack deadline (#72) verified")
     try await testPushBridgeReceiveFailureDuringStopDrain()
     try await testPushBridgeTerminalThenReceiveFailureDuringStop()
+    try await testPushBridgeCleanCloseBeforeTerminalFailsStop()
     try await testPushBridgeAbnormalCloseAfterTerminalDuringSettle()
     try await testPushBridgeCleanCloseCompletesSocketCloseDrain()
     print("✔ Push bridge abnormal disconnect during stop drain (#73) verified")
@@ -758,6 +760,41 @@ private func testPushBridgeSetupTimeoutBeforeOpen() async throws {
     assert(transport.cancelCount >= 1, "Pre-open setup timeout must cancel transport, got \(transport.cancelCount)")
 }
 
+private func testPushBridgeSetupTimeoutCombinedDeadline() async throws {
+    // #72: connection + setup-ack share one combined deadline from
+    // session start (opening at t=106 does not grant another 10s).
+    let now = LockedBox<Double>(100)
+    let config = makeSetupGatedFixture(now: now)
+    let transport = FakeWebSocketTransport(opened: false)
+    let session = PushEventLiveSession(transport: transport, config: config)
+
+    now.withLock { $0 = 106 }
+    transport.open()
+    try await session.waitUntilOpen()
+
+    let finished = LockedBox(false)
+    let processTask = Task { () -> Result<LiveStreamStep, Error> in
+        let result: Result<LiveStreamStep, Error>
+        do { result = .success(try await session.process(chunk: [0.1, 0.2])) }
+        catch { result = .failure(error) }
+        finished.withLock { $0 = true }
+        return result
+    }
+    try? await Task.sleep(nanoseconds: 50_000_000)
+    assert(!finished.value, "Process must still wait at t=106 (before combined 10s deadline)")
+
+    now.withLock { $0 = 111 } // 11s since start, only 5s since open
+    let completed = await pushPollFinished(finished)
+    assert(completed, "Combined setup deadline must expire at t=110, not reset at open")
+    let result = await processTask.value
+    switch result {
+    case .success(let step):
+        assertionFailure("Combined setup timeout must throw, got success \(step)")
+    case .failure(let error):
+        assertNetworkError(error, "Combined setup timeout must surface as STTError.networkError")
+    }
+}
+
 private func testPushBridgeSetupCompleteBeforeDeadline() async throws {
     let now = LockedBox<Double>(100)
     let config = makeSetupGatedFixture(now: now)
@@ -848,6 +885,38 @@ private func testPushBridgeTerminalThenReceiveFailureDuringStop() async throws {
         return
     }
     assert(step.committedDelta == "one", "Stop after terminal must flush buffered finals, got [\(step.committedDelta)]")
+}
+
+private func testPushBridgeCleanCloseBeforeTerminalFailsStop() async throws {
+    // #73: on a terminal-event provider (socketCloseCompletesDrain == false),
+    // a clean server close (CancellationError) before any terminal event
+    // must fail stop() instead of silently returning a truncated prefix.
+    let (session, transport) = makeFixtureSession(
+        config: makeFixtureConfig(stopTimeout: 2, closeMessages: [.string("close")])
+    )
+    try await session.waitUntilOpen()
+    _ = try await session.process(chunk: [0.1])
+    transport.deliver(.string("final:one"))
+    let peeked = await pushPollPeek(session) { $0.committedDelta == "one" }
+    assert(peeked.committedDelta == "one", "Final must be buffered before stop, got [\(peeked.committedDelta)]")
+
+    let stopTask = Task { () -> Result<LiveStreamStep, Error> in
+        do { return .success(try await session.stop()) }
+        catch { return .failure(error) }
+    }
+    let sawClose = await pushPollUntil {
+        transport.sentMessages.contains(.string("close"))
+    }
+    assert(sawClose, "Stop must send the close hook")
+
+    transport.failReceive(with: CancellationError())
+    let result = await stopTask.value
+    switch result {
+    case .success(let step):
+        assertionFailure("Clean close before terminal must throw on terminal-event provider, got success [\(step.committedDelta)]")
+    case .failure(let error):
+        assertNetworkError(error, "Clean close before terminal must surface as STTError.networkError")
+    }
 }
 
 private func testPushBridgeAbnormalCloseAfterTerminalDuringSettle() async throws {

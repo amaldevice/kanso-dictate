@@ -111,7 +111,7 @@ private func stopRevAISession(
 ) async {
     let task = Task { try? await session.stop() }
     _ = await revPollUntil { transport.sentMessages.contains(expectedEOSMessage) }
-    transport.simulateServerClose()
+    transport.simulateCleanServerClose()
     _ = await task.value
 }
 
@@ -303,7 +303,7 @@ private final class RevAIFakeTransport: WebSocketTransport, @unchecked Sendable 
     /// Mimics the server cleanly terminating the connection after
     /// EOS (drain-complete): pending receives get
     /// `CancellationError`, further sends fail.
-    func simulateServerClose() {
+    func simulateCleanServerClose() {
         simulateServerClose(abnormal: false)
     }
 
@@ -579,7 +579,7 @@ private func testRevAILiveRecordedFinalsReconstructExactly() async throws {
         (kind: "punct", value: "."),
     ]))
     _ = await revPollPeek(session) { $0.committedDelta == "Thank you." }
-    transport.simulateServerClose()
+    transport.simulateCleanServerClose()
     let flushed = try await stopTask.value
     assert(flushed.committedDelta == "Thank you.", "Flush mismatch: [\(flushed.committedDelta)]")
 
@@ -626,7 +626,7 @@ private func testRevAILiveFinalAfterRelease() async throws {
     ]))
     let peeked = await revPollPeek(session) { $0.committedDelta == "tail words." }
     assert(peeked.committedDelta == "tail words.", "Post-EOS final must be buffered for the flush, got [\(peeked.committedDelta)]")
-    transport.simulateServerClose()
+    transport.simulateCleanServerClose()
 
     let flushed = try await stopTask.value
     assert(flushed.committedDelta == "tail words.", "Stop flush must return the drained final, got [\(flushed.committedDelta)]")

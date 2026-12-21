@@ -32,6 +32,7 @@ func runSpeechmaticsLiveTests() async throws {
     testSpeechmaticsEndOfStreamMessage()
     print("✔ Speechmatics EndOfStream last_seq_no helper verified")
     try await testSpeechmaticsLiveEndOfStreamSeqNo()
+    try await testSpeechmaticsLiveEndOfStreamZeroFrames()
     print("✔ Speechmatics live session EndOfStream carries transmitted frame count verified")
     try await testSpeechmaticsLiveErrorEventSurfaces()
     print("✔ Speechmatics live Error event surfacing verified")
@@ -748,6 +749,24 @@ private func testSpeechmaticsLiveEndOfStreamSeqNo() async throws {
     assert(
         (endOfStream?["last_seq_no"] as? NSNumber)?.intValue == 3,
         "EndOfStream last_seq_no must equal transmitted frame count 3, got \(String(describing: endOfStream))"
+    )
+}
+
+private func testSpeechmaticsLiveEndOfStreamZeroFrames() async throws {
+    let (session, transport, _, _) = try await makeSpeechmaticsSession()
+    try await session.waitUntilOpen()
+
+    let stopTask = Task { try await session.stop() }
+    let sawEndOfStream = await smPollUntil { smSentContainsEndOfStream(transport) }
+    assert(sawEndOfStream, "Release with zero frames must send EndOfStream, got \(transport.sentMessages)")
+    transport.deliver(smEndOfTranscriptMessage)
+    _ = try await stopTask.value
+
+    let endOfStream = smSentEndOfStreamJSON(transport)
+    assert(endOfStream?["message"] as? String == "EndOfStream", "EndOfStream message mismatch: \(String(describing: endOfStream))")
+    assert(
+        (endOfStream?["last_seq_no"] as? NSNumber)?.intValue == 0,
+        "EndOfStream last_seq_no must be 0 when no frames were sent, got \(String(describing: endOfStream))"
     )
 }
 
