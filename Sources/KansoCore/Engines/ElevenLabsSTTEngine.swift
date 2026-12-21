@@ -308,7 +308,11 @@ extension ElevenLabsSTTEngine: LiveStreamingEngine {
             isTerminalEvent: { message in
                 guard closeSignal.isFired else { return false }
                 return Self.messageType(of: message) == "committed_transcript"
-            }
+            },
+            // The first post-close commit may be an earlier in-flight
+            // VAD segment; settle briefly so the final segment lands
+            // before stop completes (#76).
+            terminalSettleInterval: 1.5
         )
         return PushEventLiveSession(transport: transport, config: config)
     }
