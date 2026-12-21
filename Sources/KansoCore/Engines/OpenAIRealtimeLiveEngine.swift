@@ -32,6 +32,12 @@ public enum OpenAIRealtimeTranscription {
     /// does not name a realtime-capable one.
     public static let recommendedModel = "gpt-live-transcribe"
 
+    /// File-compatible batch model sent by the live wrapper's batch
+    /// fallback (#75): `/v1/audio/transcriptions` rejects the
+    /// realtime-only models with `verbose_json`, so a qualifying
+    /// config's batch paste uses this model with `json` instead.
+    public static let batchFallbackModel = "gpt-4o-mini-transcribe"
+
     /// Transcription model names the Realtime transcription endpoint
     /// accepts (session-config model ids).
     public static let realtimeCapableModels: [String] = [
@@ -284,10 +290,16 @@ public final class OpenAIRealtimeDeltaAccumulator: @unchecked Sendable {
 /// for qualifying configurations (OpenAI endpoint + realtime-capable
 /// model); every other remote config keeps the batch-only engine
 /// and its exact current behaviour. Batch transcription delegates
-/// to the wrapped engine unchanged, so preview mode still finishes
-/// with the same-provider batch paste on release.
+/// to the wrapped engine, so preview mode still finishes with the
+/// same-provider batch paste on release; for a qualifying config
+/// the wrapped engine sends the file-compatible fallback model
+/// (#75) while the live path keeps the configured realtime model
+/// (`liveModel`).
 public final class OpenAIRealtimeSTTEngine: LiveStreamingEngine, @unchecked Sendable {
     public let batchEngine: OpenAICompatibleSTTEngine
+    /// Configured model for the live path, before any batch-fallback
+    /// model substitution on `batchEngine`.
+    public let liveModel: String
     public let identifier: String
     public let displayName: String
     public let isLocal: Bool
@@ -300,7 +312,14 @@ public final class OpenAIRealtimeSTTEngine: LiveStreamingEngine, @unchecked Send
         batchEngine: OpenAICompatibleSTTEngine,
         transportFactory: any WebSocketTransportFactory = URLSessionWebSocketTransportFactory()
     ) {
-        self.batchEngine = batchEngine
+        self.liveModel = batchEngine.config.model
+        if OpenAIRealtimeTranscription.qualifies(baseURL: batchEngine.config.baseURL, model: batchEngine.config.model) {
+            self.batchEngine = batchEngine.replacingModel(OpenAIRealtimeTranscription.batchFallbackModel)
+        } else {
+            self.batchEngine = batchEngine
+        }
+        // Wrapper identity stays the configured engine's, even when
+        // the batch engine was cloned onto the fallback model.
         self.identifier = batchEngine.identifier
         self.displayName = batchEngine.displayName
         self.isLocal = batchEngine.isLocal
@@ -330,7 +349,7 @@ public final class OpenAIRealtimeSTTEngine: LiveStreamingEngine, @unchecked Send
 
     /// Session-config transcription model for the live path.
     public var resolvedTranscriptionModel: String {
-        OpenAIRealtimeTranscription.resolvedTranscriptionModel(config.model)
+        OpenAIRealtimeTranscription.resolvedTranscriptionModel(liveModel)
     }
 
     /// Builds the multipart batch request via the wrapped engine.
@@ -358,7 +377,7 @@ public final class OpenAIRealtimeSTTEngine: LiveStreamingEngine, @unchecked Send
     /// missing key throws the shared 401 — both before connecting,
     /// so batch dictation is never disturbed.
     public func buildLiveRequest(language: String?) throws -> URLRequest {
-        guard OpenAIRealtimeTranscription.qualifies(baseURL: config.baseURL, model: config.model) else {
+        guard OpenAIRealtimeTranscription.qualifies(baseURL: config.baseURL, model: liveModel) else {
             throw STTError.httpError(
                 statusCode: 400,
                 message: "OpenAI Realtime live streaming requires OpenAI's endpoint (https://api.openai.com/v1) with a realtime transcription model (\(OpenAIRealtimeTranscription.realtimeCapableModels.joined(separator: ", "))). This endpoint/model combination is batch-only — dictation continues via the batch transcription endpoint."

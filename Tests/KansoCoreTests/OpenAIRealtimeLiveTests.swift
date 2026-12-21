@@ -42,6 +42,8 @@ func runOpenAIRealtimeLiveTests() async throws {
     print("✔ OpenAI realtime 16kHz->24kHz PCM upsampling verified")
     testOpenAIRealtimeBatchUnchanged()
     print("✔ OpenAI-compatible batch path unchanged for qualifying and non-qualifying configs verified")
+    testOpenAIRealtimeBatchFallbackModel()
+    print("✔ OpenAI realtime qualifying batch fallback (gpt-4o-mini-transcribe + json, live model preserved) verified")
     await testOpenAIRealtimeCoordinatorPreview()
     print("✔ OpenAI realtime coordinator preview (batch paste on release) verified")
     await testOpenAIRealtimeCoordinatorInsertion()
@@ -770,8 +772,8 @@ private func testOpenAIRealtimeUpsampling() {
 
 private func testOpenAIRealtimeBatchUnchanged() {
     // Qualifying config: batch remains the OpenAI-compatible
-    // multipart call with the configured (realtime-capable) model,
-    // so preview mode's release paste uses the same provider/model.
+    // multipart call, but sends the file-compatible fallback model
+    // (#75), so preview mode's release paste uses the same provider.
     let transport = OpenAIFakeTransport(opened: true)
     let (engine, _) = makeOpenAIFixtureEngine(transport: transport, model: "gpt-4o-transcribe")
     assert(engine.identifier == "remote.gpt-4o-transcribe", "Batch identifier must be unchanged, got \(engine.identifier)")
@@ -780,7 +782,7 @@ private func testOpenAIRealtimeBatchUnchanged() {
     let request = try! engine.buildRequest(audioData: audio, language: nil, prompt: nil)
     assert(request.url!.path == "/v1/audio/transcriptions", "Batch route must be unchanged, got \(request.url!.path)")
     let body = String(data: request.httpBody!, encoding: .utf8) ?? ""
-    assert(body.contains("gpt-4o-transcribe"), "Batch must send the configured model, body: \(body)")
+    assert(body.contains("gpt-4o-mini-transcribe"), "Batch must send the fallback model, body: \(body)")
 
     // Non-qualifying Groq config through the plain batch engine:
     // request shape identical to before #59.
@@ -794,6 +796,50 @@ private func testOpenAIRealtimeBatchUnchanged() {
     let groqRequest = try! groq.buildRequest(audioData: audio, language: nil, prompt: nil)
     assert(groqRequest.url!.path == "/openai/v1/audio/transcriptions", "Groq batch route must be unchanged, got \(groqRequest.url!.path)")
     assert(groqRequest.value(forHTTPHeaderField: "Authorization") == "Bearer gsk-test")
+}
+
+private func testOpenAIRealtimeBatchFallbackModel() {
+    // #75: a qualifying live config's batch fallback must not send the
+    // realtime model (rejected by /v1/audio/transcriptions for
+    // gpt-transcribe-family models) nor verbose_json. The live path
+    // keeps the original realtime model.
+    let transport = OpenAIFakeTransport(opened: true)
+    let (engine, _) = makeOpenAIFixtureEngine(transport: transport, model: "gpt-live-transcribe")
+    let audio = Data([0x52, 0x49, 0x46, 0x46, 0x00, 0x01])
+    let request = try! engine.buildRequest(audioData: audio, language: nil, prompt: nil)
+    let body = String(data: request.httpBody!, encoding: .utf8) ?? ""
+    assert(
+        body.contains("name=\"model\"\r\n\r\ngpt-4o-mini-transcribe"),
+        "Qualifying batch fallback must send gpt-4o-mini-transcribe, body: \(body)"
+    )
+    assert(
+        body.contains("name=\"response_format\"\r\n\r\njson"),
+        "Qualifying batch fallback must send response_format json, body: \(body)"
+    )
+    assert(!body.contains("verbose_json"), "Qualifying batch fallback must not send verbose_json, body: \(body)")
+    assert(
+        engine.resolvedTranscriptionModel == "gpt-live-transcribe",
+        "Live path must keep the original realtime model, got \(engine.resolvedTranscriptionModel)"
+    )
+
+    // Non-qualifying whisper-1 stays exactly as before: verbose_json.
+    let whisper = OpenAICompatibleSTTEngine(
+        config: OpenAICompatibleConfig(
+            baseURL: URL(string: "https://api.openai.com/v1")!,
+            apiKey: "oai-test-key",
+            model: "whisper-1"
+        )
+    )
+    let whisperRequest = try! whisper.buildRequest(audioData: audio, language: nil, prompt: nil)
+    let whisperBody = String(data: whisperRequest.httpBody!, encoding: .utf8) ?? ""
+    assert(
+        whisperBody.contains("name=\"model\"\r\n\r\nwhisper-1"),
+        "Non-qualifying batch must send the configured model, body: \(whisperBody)"
+    )
+    assert(
+        whisperBody.contains("name=\"response_format\"\r\n\r\nverbose_json"),
+        "Non-qualifying whisper-1 must still send verbose_json, body: \(whisperBody)"
+    )
 }
 
 // MARK: - Coordinator level: preview vs insertion
