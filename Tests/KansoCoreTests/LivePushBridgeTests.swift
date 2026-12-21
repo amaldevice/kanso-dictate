@@ -28,6 +28,9 @@ func runLivePushBridgeTests() async throws {
     print("✔ Push bridge stop drain/timeout verified")
     try await testPushBridgeSupersededSessionGuard()
     print("✔ Push bridge superseded-session guard verified")
+    try await testPushBridgeSetupTimeout()
+    try await testPushBridgeSetupCompleteBeforeDeadline()
+    print("✔ Push bridge setup-ack deadline (#72) verified")
 }
 
 // MARK: - Fixtures
@@ -45,6 +48,9 @@ private let fixtureParser: @Sendable (WebSocketMessage) throws -> PushTranscript
     }
     if text.hasPrefix("interim:") {
         return PushTranscriptEvent.interim(String(text.dropFirst(8)))
+    }
+    if text == "setup" {
+        return .setupComplete
     }
     if text == "malformed" {
         throw STTError.decodingError("bad fixture event")
@@ -616,4 +622,99 @@ private func testPushBridgeSupersededSessionGuard() async throws {
 
     let stepB = try await sessionB.process(chunk: [0.1])
     assert(stepB.committedDelta == "from b", "Session B must deliver its own final, got [\(stepB.committedDelta)]")
+}
+
+// MARK: - Setup-ack deadline (#72)
+
+private func makeSetupGatedFixture(now: LockedBox<Double>) -> PushEventLiveSessionConfig {
+    PushEventLiveSessionConfig(
+        frameSizeSamples: 16_000,
+        stopTimeout: 1,
+        parseEvent: fixtureParser,
+        audioMessages: { [.data($0)] },
+        isTerminalEvent: { message in
+            if case .string("done") = message { return true }
+            return false
+        },
+        requiresSetupComplete: true,
+        clock: { now.value }
+    )
+}
+
+private func testPushBridgeSetupTimeout() async throws {
+    let now = LockedBox<Double>(100)
+    let config = makeSetupGatedFixture(now: now)
+    let transport = FakeWebSocketTransport(opened: true)
+    let session = PushEventLiveSession(transport: transport, config: config)
+    try await session.waitUntilOpen()
+
+    // No setupComplete ever arrives; process() must not block forever.
+    let finished = LockedBox(false)
+    let processTask = Task { () -> Result<LiveStreamStep, Error> in
+        let result: Result<LiveStreamStep, Error>
+        do { result = .success(try await session.process(chunk: [0.1, 0.2])) }
+        catch { result = .failure(error) }
+        finished.withLock { $0 = true }
+        return result
+    }
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    assert(!finished.value, "Process must block while setup ack is pending (before deadline)")
+    // Default setupTimeout is 10s; socket opened at t=100.
+    now.withLock { $0 = 111 }
+    let completed = await pushPollFinished(finished)
+    assert(completed, "Process must fail after setup-ack deadline instead of hanging forever")
+    let result = await processTask.value
+    switch result {
+    case .success(let step):
+        assertionFailure("Setup timeout must throw, got success \(step)")
+    case .failure(let error):
+        assertNetworkError(error, "Setup timeout must surface as STTError.networkError")
+        if let sttError = error as? STTError, case .networkError(let msg) = sttError {
+            assert(msg.contains("setup"), "Setup timeout error must mention setup, got [\(msg)]")
+        }
+    }
+    assert(transport.cancelCount >= 1, "Setup timeout must cancel transport, got \(transport.cancelCount)")
+
+    // Late setupComplete must not resurrect the latched failure.
+    transport.deliver(.string("setup"))
+    var thrown: Error?
+    do { _ = try await session.process(chunk: [0.1]) }
+    catch { thrown = error }
+    assertNetworkError(thrown, "Late setupComplete must not resurrect a timed-out session")
+}
+
+private func testPushBridgeSetupCompleteBeforeDeadline() async throws {
+    let now = LockedBox<Double>(100)
+    let config = makeSetupGatedFixture(now: now)
+    let transport = FakeWebSocketTransport(opened: true)
+    let session = PushEventLiveSession(transport: transport, config: config)
+    try await session.waitUntilOpen()
+
+    let finished = LockedBox(false)
+    let processTask = Task { () -> Result<LiveStreamStep, Error> in
+        let result: Result<LiveStreamStep, Error>
+        do { result = .success(try await session.process(chunk: [0.1, 0.2])) }
+        catch { result = .failure(error) }
+        finished.withLock { $0 = true }
+        return result
+    }
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    assert(!finished.value, "Setup-gated process must block until setupComplete")
+    assert(transport.sentMessages.isEmpty, "No audio may be sent before setupComplete, got \(transport.sentMessages)")
+    now.withLock { $0 = 105 } // before the 10s deadline
+    transport.deliver(.string("setup"))
+    let result = await processTask.value
+    guard case .success = result else {
+        assertionFailure("SetupComplete before deadline must succeed, got \(result)")
+        return
+    }
+    assert(!transport.sentMessages.isEmpty, "Audio must flush after setupComplete")
+}
+
+private func pushPollFinished(_ finished: LockedBox<Bool>) async -> Bool {
+    for _ in 0..<100 {
+        if finished.value { return true }
+        try? await Task.sleep(nanoseconds: 20_000_000)
+    }
+    return finished.value
 }

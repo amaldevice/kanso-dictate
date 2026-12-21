@@ -32,6 +32,10 @@ public struct PushEventLiveSessionConfig: Sendable {
     public var frameSizeSamples: Int
     /// Bounded wait in `stop()` for post-close finals / terminal event.
     public var stopTimeout: TimeInterval
+    /// Bounded wait for the setup acknowledgement when
+    /// `requiresSetupComplete` is true; measured from socket open via
+    /// the injected clock. Expiry latches a network error.
+    public var setupTimeout: TimeInterval
     /// Parses one transport message into a transcript event. Throwing
     /// surfaces as `STTError.decodingError` (unless the error already is
     /// an `STTError`, which is passed through).
@@ -66,6 +70,7 @@ public struct PushEventLiveSessionConfig: Sendable {
     public init(
         frameSizeSamples: Int = 16_000,
         stopTimeout: TimeInterval = 3,
+        setupTimeout: TimeInterval = 10,
         parseEvent: @escaping @Sendable (WebSocketMessage) throws -> PushTranscriptEvent,
         audioMessages: @escaping @Sendable (Data) -> [WebSocketMessage] = { [.data($0)] },
         onOpenMessages: @escaping @Sendable () -> [WebSocketMessage] = { [] },
@@ -81,6 +86,7 @@ public struct PushEventLiveSessionConfig: Sendable {
     ) {
         self.frameSizeSamples = frameSizeSamples
         self.stopTimeout = stopTimeout
+        self.setupTimeout = setupTimeout
         self.parseEvent = parseEvent
         self.audioMessages = audioMessages
         self.onOpenMessages = onOpenMessages
@@ -179,6 +185,15 @@ private actor PushEventBridgeState {
         sentThrough >= seq
     }
 
+    /// True when a setup-gated provider opened the socket but its
+    /// setup acknowledgement never arrived within `timeout`
+    /// (measured from socket open via the injected clock).
+    func setupTimeoutExpired(_ timeout: TimeInterval) -> Bool {
+        guard requiresSetupComplete, socketOpen, !setupCompleteSeen,
+              failure == nil, let socketOpenedAt else { return false }
+        return clock() - socketOpenedAt > timeout
+    }
+
     func claimFlush() -> Bool {
         guard !flushClaimed, socketOpen, audioReady, failure == nil,
               !stopping, !stopped, !pendingFrames.isEmpty else { return false }
@@ -244,8 +259,11 @@ private actor PushEventBridgeState {
         case .setupComplete:
             // Latched even if the on-open sends have not finished
             // yet; `audioReady` also requires those, so ordering
-            // races cannot release audio early.
-            setupCompleteSeen = true
+            // races cannot release audio early. A late ack after a
+            // latched failure (e.g. setup timeout) must not resurrect.
+            if failure == nil {
+                setupCompleteSeen = true
+            }
         case .interim(let text, let language):
             latestPending = text
             if let language { latestLanguage = language }
@@ -521,6 +539,12 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
     private func waitUntilSent(_ seq: Int) async throws {
         while true {
             if await state.isSentThrough(seq) { return }
+            if await state.setupTimeoutExpired(config.setupTimeout) {
+                let error = STTError.networkError("Live setup acknowledgement timed out")
+                await state.latchFailure(error)
+                await cancelTransportIfNeeded()
+                throw error
+            }
             if let error = await state.terminalError { throw error }
             try await Task.sleep(nanoseconds: 5_000_000)
         }
