@@ -3,6 +3,10 @@ import Foundation
 /// Configuration for the Speechmatics batch Remote STT Engine.
 public struct SpeechmaticsSTTConfig: Sendable, Equatable {
     public static let defaultModel = "enhanced"
+    /// Single source for the live default language (#74): used only
+    /// where a language is required (the enhanced operating point);
+    /// `init` normalizes `defaultLanguage` against it.
+    public static let defaultLiveLanguage = "en"
     public static let baseJobsURL = URL(string: "https://asr.api.speechmatics.com/v2/jobs")!
 
     public let apiKey: String?
@@ -15,14 +19,15 @@ public struct SpeechmaticsSTTConfig: Sendable, Equatable {
     public init(
         apiKey: String? = nil,
         model: String = defaultModel,
-        defaultLanguage: String = "en",
+        defaultLanguage: String = defaultLiveLanguage,
         timeoutInterval: TimeInterval = 30.0,
         pollInterval: TimeInterval = 1.0,
         maxPollAttempts: Int = 60
     ) {
         self.apiKey = apiKey
         self.model = model
-        self.defaultLanguage = defaultLanguage
+        let trimmedDefault = defaultLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.defaultLanguage = trimmedDefault.isEmpty ? Self.defaultLiveLanguage : trimmedDefault
         self.timeoutInterval = timeoutInterval
         self.pollInterval = pollInterval
         self.maxPollAttempts = maxPollAttempts
@@ -229,6 +234,11 @@ extension SpeechmaticsSTTEngine: LiveStreamingEngine {
     /// to the nearest region).
     public static let baseLiveURL = URL(string: "wss://global.rt.speechmatics.com/v2")!
 
+    /// Legacy static form of the graceful end-of-audio signal, without
+    /// a sequence number. Retained as public API (#74); the live path
+    /// uses `makeEndOfStreamMessage(lastSeqNo:)` below.
+    public static let endOfStreamMessage = "{\"message\":\"EndOfStream\"}"
+
     /// Speechmatics' graceful end-of-audio signal: sent on release; the
     /// server flushes remaining finals and answers `EndOfTranscript`,
     /// which (`isTerminalLiveEvent`) completes the bridge drain. Carries
@@ -250,10 +260,10 @@ extension SpeechmaticsSTTEngine: LiveStreamingEngine {
         let config = PushEventLiveSessionConfig(
             frameSizeSamples: 16_000,
             parseEvent: Self.parseLiveEvent,
-            audioMessages: { data in
-                frameCounter.increment()
-                return [.data(data)]
-            },
+            audioMessages: { [.data($0)] },
+            // Count only successfully transmitted frames (#74), so
+            // last_seq_no never includes a failed send.
+            didSendFrame: { frameCounter.increment() },
             onOpenMessages: { [.string(startMessage)] },
             closeMessages: { [.string(Self.makeEndOfStreamMessage(lastSeqNo: frameCounter.current))] },
             isTerminalEvent: Self.isTerminalLiveEvent
@@ -283,10 +293,12 @@ extension SpeechmaticsSTTEngine: LiveStreamingEngine {
     /// the socket opens, before any binary audio: raw PCM s16le
     /// 16 kHz audio format, and a transcription config built from the
     /// existing settings exactly like batch (`operating_point` = the
-    /// configured model; `language` always set — the trimmed supplied
-    /// language, else `config.defaultLanguage`, so the enhanced model
-    /// gets a valid realtime language (#74)). `enable_partials` turns
-    /// on the `AddPartialTranscript` stream the live preview renders.
+    /// configured model; `language` = the trimmed supplied language
+    /// when present, else `config.defaultLanguage` only for the
+    /// enhanced operating point — which requires a valid realtime
+    /// language — and omitted otherwise, preserving auto-detect
+    /// (#74)). `enable_partials` turns on the
+    /// `AddPartialTranscript` stream the live preview renders.
     public func buildStartRecognitionMessage(language: String?) throws -> String {
         guard !trimmedModel.isEmpty else {
             throw STTError.httpError(statusCode: 400, message: "Missing Speechmatics model. Set one in Settings (live streaming needs a model such as 'enhanced').")
@@ -296,8 +308,14 @@ extension SpeechmaticsSTTEngine: LiveStreamingEngine {
             "enable_partials": true,
         ]
         let supplied = language?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let configuredDefault = config.defaultLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
-        transcription["language"] = (supplied?.isEmpty == false ? supplied! : (configuredDefault.isEmpty ? "en" : configuredDefault))
+        if let supplied, !supplied.isEmpty {
+            transcription["language"] = supplied
+        } else if trimmedModel.caseInsensitiveCompare(SpeechmaticsSTTConfig.defaultModel) == .orderedSame {
+            // Enhanced requires a language; the config already
+            // normalized its default (single-source
+            // `defaultLiveLanguage`) in init.
+            transcription["language"] = config.defaultLanguage
+        }
         let object: [String: Any] = [
             "message": "StartRecognition",
             "audio_format": [

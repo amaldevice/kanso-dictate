@@ -429,6 +429,43 @@ private func testSpeechmaticsStartRecognitionMessage() {
     let idObject = try! JSONSerialization.jsonObject(with: Data(idText.utf8)) as! [String: Any]
     let idTranscription = idObject["transcription_config"] as! [String: Any]
     assert(idTranscription["language"] as? String == "id", "Configured language must pass through trimmed, got \(idTranscription)")
+
+    // #74: the config default language is normalized once, in init,
+    // against the single-source defaultLiveLanguage ("en").
+    assert(SpeechmaticsSTTConfig.defaultLiveLanguage == "en", "defaultLiveLanguage must be \"en\"")
+    assert(
+        SpeechmaticsSTTConfig(apiKey: "k", defaultLanguage: "   ").defaultLanguage == "en",
+        "Blank defaultLanguage must normalize to defaultLiveLanguage"
+    )
+    assert(
+        SpeechmaticsSTTConfig(apiKey: "k", defaultLanguage: "  id ").defaultLanguage == "id",
+        "defaultLanguage must be trimmed in init"
+    )
+
+    // #74: the default language applies only where required — the
+    // enhanced operating point (case-insensitive). Other operating
+    // points omit the key when unspecified (auto-detect, like batch).
+    let (standardEngine, _) = makeSpeechmaticsFixtureEngine(transport: transport, model: "standard")
+    let standardText = try! standardEngine.buildStartRecognitionMessage(language: nil)
+    let standardObject = try! JSONSerialization.jsonObject(with: Data(standardText.utf8)) as! [String: Any]
+    let standardTranscription = standardObject["transcription_config"] as! [String: Any]
+    assert(
+        standardTranscription["language"] == nil,
+        "Non-enhanced operating point with nil language must omit the language key, got \(standardTranscription)"
+    )
+
+    // Explicit language always wins, including on non-enhanced points.
+    let standardIdText = try! standardEngine.buildStartRecognitionMessage(language: "id")
+    let standardIdObject = try! JSONSerialization.jsonObject(with: Data(standardIdText.utf8)) as! [String: Any]
+    let standardIdTranscription = standardIdObject["transcription_config"] as! [String: Any]
+    assert(standardIdTranscription["language"] as? String == "id", "Explicit language must win on non-enhanced points, got \(standardIdTranscription)")
+
+    // Enhanced matching is case-insensitive.
+    let (upperEngine, _) = makeSpeechmaticsFixtureEngine(transport: transport, model: "ENHANCED")
+    let upperText = try! upperEngine.buildStartRecognitionMessage(language: nil)
+    let upperObject = try! JSONSerialization.jsonObject(with: Data(upperText.utf8)) as! [String: Any]
+    let upperTranscription = upperObject["transcription_config"] as! [String: Any]
+    assert(upperTranscription["language"] as? String == "en", "ENHANCED (any case) with nil language must default to \"en\", got \(upperTranscription)")
 }
 
 private func testSpeechmaticsLiveMissingAndInvalidConfig() async throws {
@@ -670,6 +707,12 @@ private func testSpeechmaticsLiveEndOfStreamDrain() async throws {
 }
 
 private func testSpeechmaticsEndOfStreamMessage() {
+    // #74: the legacy static form (no seq) is restored as public API;
+    // the seq-carrying form remains the used live path.
+    assert(
+        SpeechmaticsSTTEngine.endOfStreamMessage == "{\"message\":\"EndOfStream\"}",
+        "Legacy static EndOfStream form mismatch: \(SpeechmaticsSTTEngine.endOfStreamMessage)"
+    )
     // Zero transmitted frames -> last_seq_no 0 (sorted-keys literal).
     assert(
         SpeechmaticsSTTEngine.makeEndOfStreamMessage(lastSeqNo: 0) == "{\"last_seq_no\":0,\"message\":\"EndOfStream\"}",

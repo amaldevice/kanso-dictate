@@ -20,6 +20,7 @@ func runLivePushBridgeTests() async throws {
     try await testPushBridgeCloseBeforeOpen()
     print("✔ Push bridge close-before-open verified")
     try await testPushBridgeSendFailure()
+    try await testPushBridgeDidSendFrameHook()
     try await testPushBridgeReceiveFailure()
     try await testPushBridgeMalformedEvent()
     print("✔ Push bridge transport/parse failure surfacing verified")
@@ -528,6 +529,34 @@ private func testPushBridgeSendFailure() async throws {
     do { _ = try await session.process(chunk: [0.1, 0.2]) }
     catch { thrown = error }
     assertNetworkError(thrown, "Send failure must surface as STTError.networkError")
+}
+
+private func testPushBridgeDidSendFrameHook() async throws {
+    // #74: didSendFrame fires only after a frame is successfully
+    // sent (providers count transmitted frames there, e.g.
+    // Speechmatics' EndOfStream last_seq_no); a failed send must not
+    // count.
+    let sentCount = LockedBox(0)
+    let config = PushEventLiveSessionConfig(
+        frameSizeSamples: 16_000,
+        stopTimeout: 1,
+        parseEvent: fixtureParser,
+        audioMessages: { [.data($0)] },
+        didSendFrame: { sentCount.withLock { $0 += 1 } }
+    )
+    let transport = FakeWebSocketTransport(opened: true)
+    let session = PushEventLiveSession(transport: transport, config: config)
+    try await session.waitUntilOpen()
+
+    _ = try await session.process(chunk: [0.1])
+    assert(sentCount.value == 1, "Successfully sent frame must invoke didSendFrame once, got \(sentCount.value)")
+
+    transport.failSends(with: FixtureError.boom)
+    var thrown: Error?
+    do { _ = try await session.process(chunk: [0.1]) }
+    catch { thrown = error }
+    assertNetworkError(thrown, "Send failure must surface as STTError.networkError")
+    assert(sentCount.value == 1, "Failed send must not invoke didSendFrame, got \(sentCount.value)")
 }
 
 private func testPushBridgeReceiveFailure() async throws {

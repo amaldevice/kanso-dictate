@@ -44,6 +44,11 @@ public struct PushEventLiveSessionConfig: Sendable {
     public var parseEvent: @Sendable (WebSocketMessage) throws -> PushTranscriptEvent
     /// Encodes one PCM16 audio frame for the wire.
     public var audioMessages: @Sendable (Data) -> [WebSocketMessage]
+    /// Invoked after each audio frame is successfully sent (and
+    /// marked sent): providers count transmitted frames here (e.g.
+    /// Speechmatics' `EndOfStream.last_seq_no`) so failed sends never
+    /// inflate the count (#74).
+    public var didSendFrame: @Sendable () -> Void
     /// Messages sent once the socket opens, before any queued audio
     /// (e.g. a session-start/configuration message).
     public var onOpenMessages: @Sendable () -> [WebSocketMessage]
@@ -94,6 +99,7 @@ public struct PushEventLiveSessionConfig: Sendable {
         setupTimeout: TimeInterval = 10,
         parseEvent: @escaping @Sendable (WebSocketMessage) throws -> PushTranscriptEvent,
         audioMessages: @escaping @Sendable (Data) -> [WebSocketMessage] = { [.data($0)] },
+        didSendFrame: @escaping @Sendable () -> Void = {},
         onOpenMessages: @escaping @Sendable () -> [WebSocketMessage] = { [] },
         closeMessages: @escaping @Sendable () -> [WebSocketMessage] = { [] },
         isTerminalEvent: @escaping @Sendable (WebSocketMessage) -> Bool = { _ in false },
@@ -112,6 +118,7 @@ public struct PushEventLiveSessionConfig: Sendable {
         self.setupTimeout = setupTimeout
         self.parseEvent = parseEvent
         self.audioMessages = audioMessages
+        self.didSendFrame = didSendFrame
         self.onOpenMessages = onOpenMessages
         self.closeMessages = closeMessages
         self.isTerminalEvent = isTerminalEvent
@@ -711,6 +718,7 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
                         try await transport.send(message)
                     }
                     await state.markSent(frame.seq, frameDurationSeconds: frameDuration)
+                    config.didSendFrame()
                 } catch {
                     await state.latchTransportFailure(Self.mapTransportError(error))
                     sendFailed = true
