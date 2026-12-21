@@ -62,7 +62,9 @@ public final class URLSessionWebSocketTransportFactory: WebSocketTransportFactor
 /// continuations are collected under the lock and resumed outside it.
 public final class URLSessionWebSocketTransport: WebSocketTransport, @unchecked Sendable {
 
-    private final class OpenDelegate: NSObject, URLSessionWebSocketDelegate {
+    // @unchecked Sendable: `owner` is assigned once at init, before
+    // `task.resume()`, and delegate callbacks only read it thereafter.
+    private final class OpenDelegate: NSObject, URLSessionWebSocketDelegate, @unchecked Sendable {
         weak var owner: URLSessionWebSocketTransport?
 
         func urlSession(
