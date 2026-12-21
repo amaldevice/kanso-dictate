@@ -245,7 +245,10 @@ extension RevAISTTEngine: LiveStreamingEngine {
             frameSizeSamples: 16_000,
             parseEvent: Self.parseLiveEvent,
             audioMessages: { [.data($0)] },
-            closeMessages: { [.string(Self.endOfStreamMessage)] }
+            closeMessages: { [.string(Self.endOfStreamMessage)] },
+            // Server socket-close after EOS completes the drain
+            // (no terminal event exists, #73).
+            socketCloseCompletesDrain: true
         )
         return PushEventLiveSession(transport: transport, config: config)
     }

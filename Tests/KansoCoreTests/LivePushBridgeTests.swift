@@ -31,6 +31,9 @@ func runLivePushBridgeTests() async throws {
     try await testPushBridgeSetupTimeout()
     try await testPushBridgeSetupCompleteBeforeDeadline()
     print("✔ Push bridge setup-ack deadline (#72) verified")
+    try await testPushBridgeReceiveFailureDuringStopDrain()
+    try await testPushBridgeTerminalThenReceiveFailureDuringStop()
+    print("✔ Push bridge abnormal disconnect during stop drain (#73) verified")
 }
 
 // MARK: - Fixtures
@@ -709,6 +712,70 @@ private func testPushBridgeSetupCompleteBeforeDeadline() async throws {
         return
     }
     assert(!transport.sentMessages.isEmpty, "Audio must flush after setupComplete")
+}
+
+// MARK: - Abnormal disconnect during stop drain (#73)
+
+private func testPushBridgeReceiveFailureDuringStopDrain() async throws {
+    let (session, transport) = makeFixtureSession(
+        config: makeFixtureConfig(stopTimeout: 2, closeMessages: [.string("close")])
+    )
+    try await session.waitUntilOpen()
+    _ = try await session.process(chunk: [0.1])
+    transport.deliver(.string("final:one"))
+    let peeked = await pushPollPeek(session) { $0.committedDelta == "one" }
+    assert(peeked.committedDelta == "one", "Final must be buffered before stop, got [\(peeked.committedDelta)]")
+
+    let stopTask = Task { () -> Result<LiveStreamStep, Error> in
+        do { return .success(try await session.stop()) }
+        catch { return .failure(error) }
+    }
+    let sawClose = await pushPollUntil {
+        transport.sentMessages.contains(.string("close"))
+    }
+    assert(sawClose, "Stop must send the close hook")
+
+    // Remote disconnect during drain, before any terminal event: the
+    // buffered prefix must NOT be returned as a successful complete
+    // transcript.
+    transport.failReceive(with: FixtureError.boom)
+    let result = await stopTask.value
+    switch result {
+    case .success(let step):
+        assertionFailure("Abnormal disconnect during stop drain must throw, got success [\(step.committedDelta)]")
+    case .failure(let error):
+        assertNetworkError(error, "Abnormal disconnect during stop drain must surface as STTError.networkError")
+    }
+}
+
+private func testPushBridgeTerminalThenReceiveFailureDuringStop() async throws {
+    let (session, transport) = makeFixtureSession(
+        config: makeFixtureConfig(stopTimeout: 2, closeMessages: [.string("close")])
+    )
+    try await session.waitUntilOpen()
+    _ = try await session.process(chunk: [0.1])
+    transport.deliver(.string("final:one"))
+    transport.deliver(.string("done"))
+    let peeked = await pushPollPeek(session) { $0.committedDelta == "one" }
+    assert(peeked.committedDelta == "one", "Final must be buffered before stop, got [\(peeked.committedDelta)]")
+
+    let stopTask = Task { () -> Result<LiveStreamStep, Error> in
+        do { return .success(try await session.stop()) }
+        catch { return .failure(error) }
+    }
+    let sawClose = await pushPollUntil {
+        transport.sentMessages.contains(.string("close"))
+    }
+    assert(sawClose, "Stop must send the close hook")
+
+    // Legit close after the terminal event: receive error is noise.
+    transport.failReceive(with: FixtureError.boom)
+    let result = await stopTask.value
+    guard case .success(let step) = result else {
+        assertionFailure("Receive failure after terminal must not fail stop, got \(result)")
+        return
+    }
+    assert(step.committedDelta == "one", "Stop after terminal must flush buffered finals, got [\(step.committedDelta)]")
 }
 
 private func pushPollFinished(_ finished: LockedBox<Bool>) async -> Bool {

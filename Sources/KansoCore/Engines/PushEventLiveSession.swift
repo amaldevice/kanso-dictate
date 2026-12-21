@@ -57,6 +57,14 @@ public struct PushEventLiveSessionConfig: Sendable {
     /// as Gemini/OpenAI); false keeps the wire-order fallback (audio
     /// flushes once the on-open messages are sent).
     public var requiresSetupComplete: Bool
+    /// True only for providers whose contract completes the stop
+    /// drain by the server terminating the socket after the close
+    /// hook (no terminal event exists: Deepgram/AssemblyAI/Rev.ai).
+    /// For those, a receive failure while stopping is the legitimate
+    /// drain-complete signal. Default false: an abnormal disconnect
+    /// during drain latches and `stop()` throws (#73) instead of
+    /// returning the buffered prefix as complete.
+    public var socketCloseCompletesDrain: Bool
     /// When true, sends are paced so cumulative audio sent never runs
     /// more than ~1 s ahead of wall-clock since the socket opened
     /// (AssemblyAI's real-time streaming contract, #55).
@@ -77,6 +85,7 @@ public struct PushEventLiveSessionConfig: Sendable {
         closeMessages: @escaping @Sendable () -> [WebSocketMessage] = { [] },
         isTerminalEvent: @escaping @Sendable (WebSocketMessage) -> Bool = { _ in false },
         requiresSetupComplete: Bool = false,
+        socketCloseCompletesDrain: Bool = false,
         paceAudioToRealTime: Bool = false,
         clock: @escaping @Sendable () -> TimeInterval = { CFAbsoluteTimeGetCurrent() },
         sleeper: @escaping @Sendable (TimeInterval) async -> Void = { seconds in
@@ -93,6 +102,7 @@ public struct PushEventLiveSessionConfig: Sendable {
         self.closeMessages = closeMessages
         self.isTerminalEvent = isTerminalEvent
         self.requiresSetupComplete = requiresSetupComplete
+        self.socketCloseCompletesDrain = socketCloseCompletesDrain
         self.paceAudioToRealTime = paceAudioToRealTime
         self.clock = clock
         self.sleeper = sleeper
@@ -105,6 +115,7 @@ public struct PushEventLiveSessionConfig: Sendable {
 private actor PushEventBridgeState {
     let sessionID: UUID
     private let requiresSetupComplete: Bool
+    private let socketCloseCompletesDrain: Bool
     private let paceAudioToRealTime: Bool
     private let clock: @Sendable () -> TimeInterval
 
@@ -142,11 +153,13 @@ private actor PushEventBridgeState {
     init(
         sessionID: UUID,
         requiresSetupComplete: Bool = false,
+        socketCloseCompletesDrain: Bool = false,
         paceAudioToRealTime: Bool = false,
         clock: @escaping @Sendable () -> TimeInterval = { CFAbsoluteTimeGetCurrent() }
     ) {
         self.sessionID = sessionID
         self.requiresSetupComplete = requiresSetupComplete
+        self.socketCloseCompletesDrain = socketCloseCompletesDrain
         self.paceAudioToRealTime = paceAudioToRealTime
         self.clock = clock
     }
@@ -294,11 +307,19 @@ private actor PushEventBridgeState {
         failure = error
     }
 
-    /// Latches a transport failure unless the session is already
-    /// stopping/stopped, where a receive/connect error is the expected
-    /// consequence of our own close/cancel rather than a dictation failure.
-    func latchFailureUnlessStopping(_ error: STTError) {
-        guard !stopped, !stopping, failure == nil else { return }
+    /// Latches a transport failure unless it is the expected noise of
+    /// our own doing: we already cancelled the transport locally, or
+    /// the terminal event already arrived (a close after terminal is
+    /// legitimate). Merely stopping does NOT suppress (#73): a remote
+    /// disconnect during the stop drain must latch so `stop()` throws
+    /// instead of returning the buffered prefix as complete — except
+    /// for providers whose documented contract completes drain by
+    /// server socket-close (`socketCloseCompletesDrain`, no terminal
+    /// event exists), where that close remains the drain signal.
+    func latchTransportFailure(_ error: STTError) {
+        guard !stopped, failure == nil else { return }
+        guard !transportCancelClaimed, !terminalSeen else { return }
+        guard !(stopping && socketCloseCompletesDrain) else { return }
         failure = error
     }
 
@@ -402,6 +423,7 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
         self.state = PushEventBridgeState(
             sessionID: sessionID,
             requiresSetupComplete: config.requiresSetupComplete,
+            socketCloseCompletesDrain: config.socketCloseCompletesDrain,
             paceAudioToRealTime: config.paceAudioToRealTime,
             clock: config.clock
         )
@@ -523,6 +545,13 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
         await cancelTransportIfNeeded()
         receiveTask?.cancel()
         connectTask?.cancel()
+        // A failure latched during the never-opened stop window (before
+        // our cancel claim) must surface, not be flushed as success.
+        // Expected cancel noise after the claim is suppressed by
+        // `latchTransportFailure`, so this is nil on the clean paths.
+        if let failure = await state.failure {
+            throw failure
+        }
         return await state.finishDrainForStop()
     }
 
@@ -565,7 +594,7 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
                     try await transport.send(message)
                 }
             } catch {
-                await state.latchFailureUnlessStopping(Self.mapTransportError(error))
+                await state.latchTransportFailure(Self.mapTransportError(error))
                 return
             }
             await state.markOnOpenSent()
@@ -579,7 +608,7 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
                 await state.markReceiveEnded()
                 return
             }
-            await state.latchFailureUnlessStopping(Self.mapTransportError(error))
+            await state.latchTransportFailure(Self.mapTransportError(error))
         }
     }
 
@@ -620,7 +649,7 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
                     }
                     await state.markSent(frame.seq, frameDurationSeconds: frameDuration)
                 } catch {
-                    await state.latchFailureUnlessStopping(Self.mapTransportError(error))
+                    await state.latchTransportFailure(Self.mapTransportError(error))
                     sendFailed = true
                     break
                 }
@@ -637,7 +666,7 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
                 message = try await transport.receive()
             } catch {
                 if Task.isCancelled { break }
-                await state.latchFailureUnlessStopping(Self.mapTransportError(error))
+                await state.latchTransportFailure(Self.mapTransportError(error))
                 break
             }
             do {

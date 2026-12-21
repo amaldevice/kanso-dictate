@@ -292,6 +292,9 @@ extension AssemblyAISTTEngine: LiveStreamingEngine {
             parseEvent: Self.parseLiveEvent,
             audioMessages: { [.data($0)] },
             closeMessages: { [.string(Self.terminateMessage)] },
+            // Server socket-close after Terminate completes the drain
+            // (no terminal event exists, #73).
+            socketCloseCompletesDrain: true,
             // #55 real-time pacing: steady-state 1 s recorder chunks
             // are never delayed (each arrives ~1 s after the last);
             // only a buffered burst runs into the pacing delay.
