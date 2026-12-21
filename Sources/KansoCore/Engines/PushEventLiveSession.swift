@@ -65,6 +65,12 @@ public struct PushEventLiveSessionConfig: Sendable {
     /// during drain latches and `stop()` throws (#73) instead of
     /// returning the buffered prefix as complete.
     public var socketCloseCompletesDrain: Bool
+    /// After the first terminal event, drain stays open this long
+    /// (per the injected clock) so a trailing final in a separate
+    /// message still lands before `stop()` completes (#76). Zero
+    /// completes at the terminal event. Receive-end always completes
+    /// immediately (nothing more can arrive).
+    public var terminalSettleInterval: TimeInterval
     /// When true, sends are paced so cumulative audio sent never runs
     /// more than ~1 s ahead of wall-clock since the socket opened
     /// (AssemblyAI's real-time streaming contract, #55).
@@ -86,6 +92,7 @@ public struct PushEventLiveSessionConfig: Sendable {
         isTerminalEvent: @escaping @Sendable (WebSocketMessage) -> Bool = { _ in false },
         requiresSetupComplete: Bool = false,
         socketCloseCompletesDrain: Bool = false,
+        terminalSettleInterval: TimeInterval = 0,
         paceAudioToRealTime: Bool = false,
         clock: @escaping @Sendable () -> TimeInterval = { CFAbsoluteTimeGetCurrent() },
         sleeper: @escaping @Sendable (TimeInterval) async -> Void = { seconds in
@@ -103,6 +110,7 @@ public struct PushEventLiveSessionConfig: Sendable {
         self.isTerminalEvent = isTerminalEvent
         self.requiresSetupComplete = requiresSetupComplete
         self.socketCloseCompletesDrain = socketCloseCompletesDrain
+        self.terminalSettleInterval = terminalSettleInterval
         self.paceAudioToRealTime = paceAudioToRealTime
         self.clock = clock
         self.sleeper = sleeper
@@ -116,6 +124,7 @@ private actor PushEventBridgeState {
     let sessionID: UUID
     private let requiresSetupComplete: Bool
     private let socketCloseCompletesDrain: Bool
+    private let terminalSettleInterval: TimeInterval
     private let paceAudioToRealTime: Bool
     private let clock: @Sendable () -> TimeInterval
 
@@ -134,6 +143,7 @@ private actor PushEventBridgeState {
     private var stopClaimed = false
     private var stopFinished = false
     private var terminalSeen = false
+    private var terminalSeenAt: TimeInterval?
     private var receiveEnded = false
     private var transportCancelClaimed = false
 
@@ -154,12 +164,14 @@ private actor PushEventBridgeState {
         sessionID: UUID,
         requiresSetupComplete: Bool = false,
         socketCloseCompletesDrain: Bool = false,
+        terminalSettleInterval: TimeInterval = 0,
         paceAudioToRealTime: Bool = false,
         clock: @escaping @Sendable () -> TimeInterval = { CFAbsoluteTimeGetCurrent() }
     ) {
         self.sessionID = sessionID
         self.requiresSetupComplete = requiresSetupComplete
         self.socketCloseCompletesDrain = socketCloseCompletesDrain
+        self.terminalSettleInterval = terminalSettleInterval
         self.paceAudioToRealTime = paceAudioToRealTime
         self.clock = clock
     }
@@ -177,7 +189,11 @@ private actor PushEventBridgeState {
 
     var isStopFinished: Bool { stopFinished }
 
-    var isDrainComplete: Bool { terminalSeen || receiveEnded }
+    var isDrainComplete: Bool {
+        if receiveEnded { return true }
+        guard terminalSeen, let terminalSeenAt else { return false }
+        return clock() >= terminalSeenAt + terminalSettleInterval
+    }
 
     // MARK: Outbound audio
 
@@ -291,6 +307,9 @@ private actor PushEventBridgeState {
     }
 
     func markTerminal() {
+        if terminalSeenAt == nil {
+            terminalSeenAt = clock()
+        }
         terminalSeen = true
     }
 
@@ -424,6 +443,7 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
             sessionID: sessionID,
             requiresSetupComplete: config.requiresSetupComplete,
             socketCloseCompletesDrain: config.socketCloseCompletesDrain,
+            terminalSettleInterval: config.terminalSettleInterval,
             paceAudioToRealTime: config.paceAudioToRealTime,
             clock: config.clock
         )

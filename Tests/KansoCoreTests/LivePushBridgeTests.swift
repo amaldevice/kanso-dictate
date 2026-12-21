@@ -34,6 +34,9 @@ func runLivePushBridgeTests() async throws {
     try await testPushBridgeReceiveFailureDuringStopDrain()
     try await testPushBridgeTerminalThenReceiveFailureDuringStop()
     print("✔ Push bridge abnormal disconnect during stop drain (#73) verified")
+    try await testPushBridgeTerminalSettleWindow()
+    try await testPushBridgeZeroSettleCompletesAtTerminal()
+    print("✔ Push bridge terminal settle window (#76) verified")
 }
 
 // MARK: - Fixtures
@@ -776,6 +779,88 @@ private func testPushBridgeTerminalThenReceiveFailureDuringStop() async throws {
         return
     }
     assert(step.committedDelta == "one", "Stop after terminal must flush buffered finals, got [\(step.committedDelta)]")
+}
+
+// MARK: - Terminal settle window (#76)
+
+private func makeSettlingFixtureConfig(
+    now: LockedBox<Double>,
+    settle: TimeInterval
+) -> PushEventLiveSessionConfig {
+    PushEventLiveSessionConfig(
+        frameSizeSamples: 16_000,
+        stopTimeout: 10,
+        parseEvent: fixtureParser,
+        audioMessages: { [.data($0)] },
+        closeMessages: { [.string("close")] },
+        isTerminalEvent: { message in
+            if case .string("done") = message { return true }
+            return false
+        },
+        terminalSettleInterval: settle,
+        clock: { now.value }
+    )
+}
+
+private func testPushBridgeTerminalSettleWindow() async throws {
+    let now = LockedBox<Double>(100)
+    let transport = FakeWebSocketTransport(opened: true)
+    let session = PushEventLiveSession(
+        transport: transport,
+        config: makeSettlingFixtureConfig(now: now, settle: 2)
+    )
+    try await session.waitUntilOpen()
+    _ = try await session.process(chunk: [0.1])
+    transport.deliver(.string("final:one"))
+    transport.deliver(.string("done")) // terminal at t=100
+    _ = await pushPollPeek(session) { $0.committedDelta == "one" }
+    // Give the receive loop a beat to mark the terminal at t=100.
+    try? await Task.sleep(nanoseconds: 50_000_000)
+
+    let finished = LockedBox(false)
+    let stopTask = Task { () -> Result<LiveStreamStep, Error> in
+        let result: Result<LiveStreamStep, Error>
+        do { result = .success(try await session.stop()) }
+        catch { result = .failure(error) }
+        finished.withLock { $0 = true }
+        return result
+    }
+    let sawClose = await pushPollUntil {
+        transport.sentMessages.contains(.string("close"))
+    }
+    assert(sawClose, "Stop must send the close hook")
+
+    // A final trailing the terminal within the settle window is kept.
+    now.withLock { $0 = 100.5 }
+    transport.deliver(.string("final:two"))
+    _ = await pushPollPeek(session) { $0.committedDelta == "one two" }
+    try? await Task.sleep(nanoseconds: 150_000_000)
+    assert(!finished.value, "Stop must not complete before the settle window elapses")
+
+    now.withLock { $0 = 102.5 } // past terminal(100) + settle(2)
+    let completed = await pushPollFinished(finished)
+    assert(completed, "Stop must complete once the settle window elapses")
+    let result = await stopTask.value
+    guard case .success(let flushed) = result else {
+        assertionFailure("Settled stop must succeed, got \(result)")
+        return
+    }
+    assert(flushed.committedDelta == "one two", "Trailing final within settle must be included, got [\(flushed.committedDelta)]")
+}
+
+private func testPushBridgeZeroSettleCompletesAtTerminal() async throws {
+    let now = LockedBox<Double>(100)
+    let transport = FakeWebSocketTransport(opened: true)
+    let session = PushEventLiveSession(
+        transport: transport,
+        config: makeSettlingFixtureConfig(now: now, settle: 0)
+    )
+    try await session.waitUntilOpen()
+    _ = try await session.process(chunk: [0.1])
+    transport.deliver(.string("final:one"))
+    transport.deliver(.string("done"))
+    let flushed = try await session.stop()
+    assert(flushed.committedDelta == "one", "Zero settle must complete at terminal, got [\(flushed.committedDelta)]")
 }
 
 private func pushPollFinished(_ finished: LockedBox<Bool>) async -> Bool {

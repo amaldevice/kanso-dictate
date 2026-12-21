@@ -25,6 +25,8 @@ func runElevenLabsLiveTests() async throws {
     print("✔ ElevenLabs recorded commits reconstruct committed transcript exactly verified")
     try await testElevenLabsLiveFinalAfterRelease()
     print("✔ ElevenLabs final-after-release commit/drain verified")
+    try await testElevenLabsLiveSecondCommitWithinSettleWindow()
+    print("✔ ElevenLabs second commit within settle window (#76) verified")
     try await testElevenLabsLivePreOpenBuffering()
     print("✔ ElevenLabs pre-open audio buffering verified")
     try await testElevenLabsLiveUnknownMalformedAndErrorEvents()
@@ -717,6 +719,42 @@ private func testElevenLabsLiveFinalAfterRelease() async throws {
     // Idempotent: a second stop redelivers nothing.
     let again = try await session.stop()
     assert(again == LiveStreamStep.empty, "Second stop must return empty, got \(again)")
+}
+
+private func testElevenLabsLiveSecondCommitWithinSettleWindow() async throws {
+    let (session, transport, _, _) = try await makeElevenLabsSession()
+    try await session.waitUntilOpen()
+    _ = try await session.process(chunk: [0.1, 0.2, 0.3])
+
+    let finished = LockedBox(false)
+    let stopTask = Task { () -> Result<LiveStreamStep, Error> in
+        let result: Result<LiveStreamStep, Error>
+        do { result = .success(try await session.stop()) }
+        catch { result = .failure(error) }
+        finished.withLock { $0 = true }
+        return result
+    }
+    let sawCommit = await elPollUntil { elSentAudioChunks(transport).contains(where: elIsCommitChunk) }
+    assert(sawCommit, "Release must send the final commit chunk")
+
+    // First post-close commit is the terminal signal, but an earlier
+    // in-flight VAD commit may still land right behind it (#76): stop
+    // must settle briefly instead of completing at the first commit.
+    let terminalAt = Date()
+    transport.deliver(elCommittedMessage("first"))
+    _ = await elPollPeek(session) { $0.committedDelta == "first" }
+    try? await Task.sleep(nanoseconds: 200_000_000)
+    assert(!finished.value, "Stop must not complete at the first commit; settle window must hold it open")
+    transport.deliver(elCommittedMessage("second"))
+
+    let result = await stopTask.value
+    guard case .success(let flushed) = result else {
+        assertionFailure("Stop within settle window must succeed, got \(result)")
+        return
+    }
+    assert(flushed.committedDelta == "first second", "Second commit within settle must be included, got [\(flushed.committedDelta)]")
+    let elapsed = Date().timeIntervalSince(terminalAt)
+    assert(elapsed >= 1.4, "Stop must complete only after the settle window, took \(elapsed)s")
 }
 
 private func testElevenLabsLivePreOpenBuffering() async throws {
