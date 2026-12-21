@@ -14,7 +14,7 @@ func runSpeechmaticsLiveTests() async throws {
     testSpeechmaticsLiveRequestShape()
     print("✔ Speechmatics live request shape (wss route, Bearer auth) verified")
     testSpeechmaticsStartRecognitionMessage()
-    print("✔ Speechmatics StartRecognition configuration (operating_point, detection default, partials on) verified")
+    print("✔ Speechmatics StartRecognition configuration (operating_point, default language en, partials on) verified")
     try await testSpeechmaticsLiveMissingAndInvalidConfig()
     print("✔ Speechmatics live missing-key/invalid-config stream errors verified")
     try await testSpeechmaticsLiveConfigBeforeAudio()
@@ -29,6 +29,10 @@ func runSpeechmaticsLiveTests() async throws {
     print("✔ Speechmatics live acknowledgements/info ignored verified")
     try await testSpeechmaticsLiveEndOfStreamDrain()
     print("✔ Speechmatics live EndOfStream/EndOfTranscript drain verified")
+    testSpeechmaticsEndOfStreamMessage()
+    print("✔ Speechmatics EndOfStream last_seq_no helper verified")
+    try await testSpeechmaticsLiveEndOfStreamSeqNo()
+    print("✔ Speechmatics live session EndOfStream carries transmitted frame count verified")
     try await testSpeechmaticsLiveErrorEventSurfaces()
     print("✔ Speechmatics live Error event surfacing verified")
     try await testSpeechmaticsLiveConnectFailure()
@@ -86,8 +90,28 @@ private let smErrorMessage = WebSocketMessage.string(
     "{\"message\":\"Error\",\"type\":\"quota_exceeded\",\"reason\":\"quota exceeded\"}"
 )
 
-/// Expected EndOfStream literal (independent of the engine's constant).
-private let smExpectedEndOfStream = WebSocketMessage.string("{\"message\":\"EndOfStream\"}")
+/// Expected EndOfStream literal for a given transmitted-frame count
+/// (independent of the engine's encoder; sorted-keys JSON).
+private func smExpectedEndOfStream(lastSeqNo: Int) -> WebSocketMessage {
+    .string("{\"last_seq_no\":\(lastSeqNo),\"message\":\"EndOfStream\"}")
+}
+
+/// True when any sent text message is an EndOfStream (any seq no).
+private func smSentContainsEndOfStream(_ transport: SpeechmaticsFakeTransport) -> Bool {
+    transport.sentMessages.contains { message in
+        if case .string(let text) = message { return text.contains("\"EndOfStream\"") }
+        return false
+    }
+}
+
+/// Parses the single sent EndOfStream message as JSON, if present.
+private func smSentEndOfStreamJSON(_ transport: SpeechmaticsFakeTransport) -> [String: Any]? {
+    for message in transport.sentMessages {
+        guard case .string(let text) = message, text.contains("\"EndOfStream\"") else { continue }
+        return (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+    }
+    return nil
+}
 
 private func makeSpeechmaticsFixtureEngine(
     transport: SpeechmaticsFakeTransport,
@@ -133,7 +157,7 @@ private func stopSpeechmaticsSession(
     transport: SpeechmaticsFakeTransport
 ) async {
     let task = Task { try? await session.stop() }
-    _ = await smPollUntil { transport.sentMessages.contains(smExpectedEndOfStream) }
+    _ = await smPollUntil { smSentContainsEndOfStream(transport) }
     transport.deliver(smEndOfTranscriptMessage)
     _ = await task.value
 }
@@ -379,8 +403,9 @@ private func testSpeechmaticsStartRecognitionMessage() {
     let transport = SpeechmaticsFakeTransport(opened: true)
     let (engine, _) = makeSpeechmaticsFixtureEngine(transport: transport)
 
-    // Default: language detection (no language key, mirroring batch),
-    // operating_point from the existing model setting, partials enabled.
+    // Default: nil language falls back to the config default ("en") —
+    // realtime enhanced needs a valid language (#74). operating_point
+    // from the existing model setting, partials enabled.
     let text = try! engine.buildStartRecognitionMessage(language: nil)
     let object = try! JSONSerialization.jsonObject(with: Data(text.utf8)) as! [String: Any]
     assert(object["message"] as? String == "StartRecognition", "First message must be StartRecognition, got \(object)")
@@ -391,7 +416,13 @@ private func testSpeechmaticsStartRecognitionMessage() {
     let transcription = object["transcription_config"] as! [String: Any]
     assert(transcription["operating_point"] as? String == "enhanced", "Operating point must come from existing model setting, got \(transcription)")
     assert((transcription["enable_partials"] as? NSNumber)?.boolValue == true, "Partials must be enabled for live preview, got \(transcription)")
-    assert(transcription["language"] == nil, "Language detection must be the default (no language key), got \(transcription)")
+    assert(transcription["language"] as? String == "en", "Nil language must fall back to default \"en\", got \(transcription)")
+
+    // Blank supplied language also falls back to the default.
+    let blankText = try! engine.buildStartRecognitionMessage(language: "   ")
+    let blankObject = try! JSONSerialization.jsonObject(with: Data(blankText.utf8)) as! [String: Any]
+    let blankTranscription = blankObject["transcription_config"] as! [String: Any]
+    assert(blankTranscription["language"] as? String == "en", "Blank language must fall back to default \"en\", got \(blankTranscription)")
 
     // A configured language passes through (trimmed), like batch.
     let idText = try! engine.buildStartRecognitionMessage(language: "  id  ")
@@ -610,9 +641,11 @@ private func testSpeechmaticsLiveEndOfStreamDrain() async throws {
     // Release: stop() sends EndOfStream, the server flushes its final,
     // then sends EndOfTranscript — the drain completes on that terminal
     // message (no socket close needed).
+    // One small chunk = one transmitted binary frame, so seq no is 1.
+    let expectedEndOfStream = smExpectedEndOfStream(lastSeqNo: 1)
     let stopTask = Task { try await session.stop() }
-    let sawEndOfStream = await smPollUntil { transport.sentMessages.contains(smExpectedEndOfStream) }
-    assert(sawEndOfStream, "Release must send EndOfStream")
+    let sawEndOfStream = await smPollUntil { transport.sentMessages.contains(expectedEndOfStream) }
+    assert(sawEndOfStream, "Release must send EndOfStream with last_seq_no 1, got \(transport.sentMessages)")
 
     transport.deliver(smFinalMessage(transcript: "tail words"))
     _ = await smPollPeek(session) { $0.committedDelta == "tail words" }
@@ -622,10 +655,10 @@ private func testSpeechmaticsLiveEndOfStreamDrain() async throws {
     assert(flushed.committedDelta == "tail words", "Flush must return the drained final, got [\(flushed.committedDelta)]")
 
     let sent = transport.sentMessages
-    let endCount = sent.filter { $0 == smExpectedEndOfStream }.count
+    let endCount = sent.filter { $0 == expectedEndOfStream }.count
     assert(endCount == 1, "EndOfStream must be sent exactly once, got \(endCount)")
     let audioIndex = sent.firstIndex(of: expectedAudio)
-    let endIndex = sent.firstIndex(of: smExpectedEndOfStream)
+    let endIndex = sent.firstIndex(of: expectedEndOfStream)
     assert(
         audioIndex != nil && endIndex != nil && audioIndex! < endIndex!,
         "Audio must precede EndOfStream, sent=\(sent)"
@@ -634,6 +667,45 @@ private func testSpeechmaticsLiveEndOfStreamDrain() async throws {
     // Idempotent: a second stop redelivers nothing.
     let again = try await session.stop()
     assert(again == LiveStreamStep.empty, "Second stop must return empty, got \(again)")
+}
+
+private func testSpeechmaticsEndOfStreamMessage() {
+    // Zero transmitted frames -> last_seq_no 0 (sorted-keys literal).
+    assert(
+        SpeechmaticsSTTEngine.makeEndOfStreamMessage(lastSeqNo: 0) == "{\"last_seq_no\":0,\"message\":\"EndOfStream\"}",
+        "Zero-frame EndOfStream mismatch: \(SpeechmaticsSTTEngine.makeEndOfStreamMessage(lastSeqNo: 0))"
+    )
+    let five = SpeechmaticsSTTEngine.makeEndOfStreamMessage(lastSeqNo: 5)
+    let object = try! JSONSerialization.jsonObject(with: Data(five.utf8)) as! [String: Any]
+    assert(object["message"] as? String == "EndOfStream", "EndOfStream message field mismatch: \(object)")
+    assert((object["last_seq_no"] as? NSNumber)?.intValue == 5, "EndOfStream last_seq_no must be 5, got \(object)")
+}
+
+private func testSpeechmaticsLiveEndOfStreamSeqNo() async throws {
+    let (session, transport, _, _) = try await makeSpeechmaticsSession()
+    try await session.waitUntilOpen()
+
+    // 16_001 samples subdivides into 2 frames (16_000 + 1) at the
+    // session's 16k frame size; plus one small chunk = 3 frames total.
+    // Each transmitted binary frame must count toward last_seq_no.
+    _ = try await session.process(chunk: Array(repeating: 0.1, count: 16_001))
+    _ = try await session.process(chunk: [0.1])
+    let audioFrameCount = transport.sentMessages.filter { if case .data = $0 { return true }; return false }.count
+    assert(audioFrameCount == 3, "Expected 3 transmitted binary audio frames, got \(audioFrameCount) sent=\(transport.sentMessages.count)")
+
+    let stopTask = Task { try await session.stop() }
+    let sawEndOfStream = await smPollUntil { smSentContainsEndOfStream(transport) }
+    assert(sawEndOfStream, "Release must send EndOfStream, got \(transport.sentMessages)")
+    transport.deliver(smEndOfTranscriptMessage)
+    _ = try await stopTask.value
+
+    let endOfStream = smSentEndOfStreamJSON(transport)
+    assert(endOfStream != nil, "EndOfStream must be sent text JSON, got \(transport.sentMessages)")
+    assert(endOfStream?["message"] as? String == "EndOfStream", "EndOfStream message mismatch: \(String(describing: endOfStream))")
+    assert(
+        (endOfStream?["last_seq_no"] as? NSNumber)?.intValue == 3,
+        "EndOfStream last_seq_no must equal transmitted frame count 3, got \(String(describing: endOfStream))"
+    )
 }
 
 // MARK: - Failures
@@ -920,7 +992,7 @@ private func testSpeechmaticsCoordinatorPreviewBatchPaste() async {
     assert(pasteboard.string(forType: .string) == "ORIGINAL", "Preview mode must never insert into the target app")
 
     coordinator.stopDictation()
-    _ = await smPollUntil { transport.sentMessages.contains(smExpectedEndOfStream) }
+    _ = await smPollUntil { smSentContainsEndOfStream(transport) }
     transport.deliver(smFinalMessage(transcript: " Thank you."))
     transport.deliver(smEndOfTranscriptMessage)
     await smCoordinatorPollUntil { coordinator.state == .idle }
@@ -987,7 +1059,7 @@ private func testSpeechmaticsCoordinatorLiveInsertion() async {
     )
 
     coordinator.stopDictation()
-    _ = await smPollUntil { transport.sentMessages.contains(smExpectedEndOfStream) }
+    _ = await smPollUntil { smSentContainsEndOfStream(transport) }
     transport.deliver(smFinalMessage(transcript: " Please."))
     transport.deliver(smEndOfTranscriptMessage)
     await smCoordinatorPollUntil { coordinator.state == .idle }
