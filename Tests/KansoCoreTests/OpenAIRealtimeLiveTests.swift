@@ -772,8 +772,9 @@ private func testOpenAIRealtimeUpsampling() {
 
 private func testOpenAIRealtimeBatchUnchanged() {
     // Qualifying config: batch remains the OpenAI-compatible
-    // multipart call, but sends the file-compatible fallback model
-    // (#75), so preview mode's release paste uses the same provider.
+    // multipart call; gpt-4o-transcribe is file-compatible as itself
+    // (#75 conditional fallback), so preview mode's release paste
+    // uses the same provider and model.
     let transport = OpenAIFakeTransport(opened: true)
     let (engine, _) = makeOpenAIFixtureEngine(transport: transport, model: "gpt-4o-transcribe")
     assert(engine.identifier == "remote.gpt-4o-transcribe", "Batch identifier must be unchanged, got \(engine.identifier)")
@@ -782,7 +783,14 @@ private func testOpenAIRealtimeBatchUnchanged() {
     let request = try! engine.buildRequest(audioData: audio, language: nil, prompt: nil)
     assert(request.url!.path == "/v1/audio/transcriptions", "Batch route must be unchanged, got \(request.url!.path)")
     let body = String(data: request.httpBody!, encoding: .utf8) ?? ""
-    assert(body.contains("gpt-4o-mini-transcribe"), "Batch must send the fallback model, body: \(body)")
+    assert(
+        body.contains("name=\"model\"\r\n\r\ngpt-4o-transcribe"),
+        "gpt-4o-transcribe is file-compatible as itself: batch must keep the configured model, body: \(body)"
+    )
+    assert(
+        body.contains("name=\"response_format\"\r\n\r\njson"),
+        "gpt-4o-transcribe batch must send response_format json, body: \(body)"
+    )
 
     // Non-qualifying Groq config through the plain batch engine:
     // request shape identical to before #59.
@@ -839,6 +847,47 @@ private func testOpenAIRealtimeBatchFallbackModel() {
     assert(
         whisperBody.contains("name=\"response_format\"\r\n\r\nverbose_json"),
         "Non-qualifying whisper-1 must still send verbose_json, body: \(whisperBody)"
+    )
+
+    // #75 narrowed heuristic: a qualifying gpt-4o-transcribe config is
+    // file-compatible as itself, so batch keeps that exact model
+    // (with json) instead of downgrading to the mini fallback. The
+    // live path likewise keeps gpt-4o-transcribe.
+    let (gpt4oEngine, _) = makeOpenAIFixtureEngine(transport: transport, model: "gpt-4o-transcribe")
+    let gpt4oRequest = try! gpt4oEngine.buildRequest(audioData: audio, language: nil, prompt: nil)
+    let gpt4oBody = String(data: gpt4oRequest.httpBody!, encoding: .utf8) ?? ""
+    assert(
+        gpt4oBody.contains("name=\"model\"\r\n\r\ngpt-4o-transcribe"),
+        "gpt-4o-transcribe batch must keep gpt-4o-transcribe, body: \(gpt4oBody)"
+    )
+    assert(
+        gpt4oBody.contains("name=\"response_format\"\r\n\r\njson"),
+        "gpt-4o-transcribe batch must send response_format json, body: \(gpt4oBody)"
+    )
+    assert(
+        gpt4oEngine.resolvedTranscriptionModel == "gpt-4o-transcribe",
+        "Live path must keep gpt-4o-transcribe, got \(gpt4oEngine.resolvedTranscriptionModel)"
+    )
+
+    // #75 narrowed heuristic: json is only for OpenAI gpt-family
+    // models. A non-gpt transcribe-named model on a compatible
+    // endpoint keeps verbose_json (its provider may accept/require it).
+    let nonGpt = OpenAICompatibleSTTEngine(
+        config: OpenAICompatibleConfig(
+            baseURL: URL(string: "https://api.example.com/v1")!,
+            apiKey: "test-key",
+            model: "acme-transcribe"
+        )
+    )
+    let nonGptRequest = try! nonGpt.buildRequest(audioData: audio, language: nil, prompt: nil)
+    let nonGptBody = String(data: nonGptRequest.httpBody!, encoding: .utf8) ?? ""
+    assert(
+        nonGptBody.contains("name=\"model\"\r\n\r\nacme-transcribe"),
+        "Non-gpt batch must send the configured model, body: \(nonGptBody)"
+    )
+    assert(
+        nonGptBody.contains("name=\"response_format\"\r\n\r\nverbose_json"),
+        "Non-gpt transcribe-named model must keep verbose_json, body: \(nonGptBody)"
     )
 }
 

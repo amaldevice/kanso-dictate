@@ -63,13 +63,17 @@ public final class OpenAICompatibleSTTEngine: SpeechToTextEngine, @unchecked Sen
         self.session = session
     }
 
-    /// Response format by model family (#75): OpenAI gpt
-    /// transcription/realtime models reject `verbose_json` on
-    /// `/v1/audio/transcriptions` and take plain `json`; every other
-    /// model (whisper-1, Groq/Fireworks/etc.) keeps `verbose_json`.
+    /// Response format by model family (#75): only OpenAI's own
+    /// gpt-family transcription/realtime models (`gpt-…transcribe…`
+    /// or `gpt-realtime-whisper`) reject `verbose_json` on
+    /// `/v1/audio/transcriptions` and take plain `json`. Every other
+    /// model — including non-gpt transcribe-named models on other
+    /// providers — keeps `verbose_json`, since that heuristic
+    /// previously misclassified foreign endpoints' models.
     public static func responseFormat(for model: String) -> String {
         let normalized = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if normalized.contains("transcribe") || normalized == "gpt-realtime-whisper" {
+        if normalized.hasPrefix("gpt-"),
+           normalized.contains("transcribe") || normalized == "gpt-realtime-whisper" {
             return "json"
         }
         return "verbose_json"

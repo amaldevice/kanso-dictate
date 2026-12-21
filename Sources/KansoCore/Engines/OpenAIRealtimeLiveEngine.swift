@@ -35,8 +35,28 @@ public enum OpenAIRealtimeTranscription {
     /// File-compatible batch model sent by the live wrapper's batch
     /// fallback (#75): `/v1/audio/transcriptions` rejects the
     /// realtime-only models with `verbose_json`, so a qualifying
-    /// config's batch paste uses this model with `json` instead.
+    /// config whose live model is one of those uses this model with
+    /// `json` instead.
     public static let batchFallbackModel = "gpt-4o-mini-transcribe"
+
+    /// Realtime-capable models that do not support `verbose_json`
+    /// (and are not the batch fallback itself): for these, and only
+    /// these, the batch fallback substitutes `batchFallbackModel`.
+    /// `gpt-4o-transcribe` / `gpt-4o-mini-transcribe` are
+    /// file-compatible as themselves (with `json`).
+    public static let modelsWithoutVerboseJSON: [String] = [
+        "gpt-live-transcribe",
+        "gpt-transcribe",
+        "gpt-realtime-whisper",
+    ]
+
+    /// Batch model for a resolved live model (#75): the mini
+    /// fallback only when the live model doesn't support
+    /// `verbose_json`; otherwise the live model unchanged.
+    public static func batchFallbackModel(forLiveModel model: String?) -> String {
+        let normalized = normalizedModel(model)
+        return modelsWithoutVerboseJSON.contains(normalized) ? batchFallbackModel : normalized
+    }
 
     /// Transcription model names the Realtime transcription endpoint
     /// accepts (session-config model ids).
@@ -292,9 +312,9 @@ public final class OpenAIRealtimeDeltaAccumulator: @unchecked Sendable {
 /// and its exact current behaviour. Batch transcription delegates
 /// to the wrapped engine, so preview mode still finishes with the
 /// same-provider batch paste on release; for a qualifying config
-/// the wrapped engine sends the file-compatible fallback model
-/// (#75) while the live path keeps the configured realtime model
-/// (`liveModel`).
+/// whose live model lacks `verbose_json` support the wrapped engine
+/// sends the file-compatible fallback model (#75), while the live
+/// path keeps the configured realtime model (`liveModel`).
 public final class OpenAIRealtimeSTTEngine: LiveStreamingEngine, @unchecked Sendable {
     public let batchEngine: OpenAICompatibleSTTEngine
     /// Configured model for the live path, before any batch-fallback
@@ -314,7 +334,13 @@ public final class OpenAIRealtimeSTTEngine: LiveStreamingEngine, @unchecked Send
     ) {
         self.liveModel = batchEngine.config.model
         if OpenAIRealtimeTranscription.qualifies(baseURL: batchEngine.config.baseURL, model: batchEngine.config.model) {
-            self.batchEngine = batchEngine.replacingModel(OpenAIRealtimeTranscription.batchFallbackModel)
+            // Conditional fallback (#75): only realtime-only models
+            // without verbose_json support are substituted; the
+            // file-compatible gpt-4o transcribe models batch as
+            // themselves.
+            self.batchEngine = batchEngine.replacingModel(
+                OpenAIRealtimeTranscription.batchFallbackModel(forLiveModel: batchEngine.config.model)
+            )
         } else {
             self.batchEngine = batchEngine
         }
