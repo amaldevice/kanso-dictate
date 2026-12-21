@@ -38,6 +38,7 @@ func runLivePushBridgeTests() async throws {
     try await testPushBridgeCleanCloseCompletesSocketCloseDrain()
     print("✔ Push bridge abnormal disconnect during stop drain (#73) verified")
     try await testPushBridgeTerminalSettleWindow()
+    try await testPushBridgeFinalExtendsSettleWindow()
     try await testPushBridgeZeroSettleCompletesAtTerminal()
     print("✔ Push bridge terminal settle window (#76) verified")
 }
@@ -958,6 +959,62 @@ private func testPushBridgeTerminalSettleWindow() async throws {
         return
     }
     assert(flushed.committedDelta == "one two", "Trailing final within settle must be included, got [\(flushed.committedDelta)]")
+}
+
+private func testPushBridgeFinalExtendsSettleWindow() async throws {
+    // #76 activity-based settle: a final arriving after the terminal
+    // event (still within the settle window) extends the window from
+    // that final, so a burst of trailing finals in separate messages
+    // cannot be cut off by a window anchored only at the terminal.
+    let now = LockedBox<Double>(100)
+    let transport = FakeWebSocketTransport(opened: true)
+    let session = PushEventLiveSession(
+        transport: transport,
+        config: makeSettlingFixtureConfig(now: now, settle: 1.5)
+    )
+    try await session.waitUntilOpen()
+    _ = try await session.process(chunk: [0.1])
+    transport.deliver(.string("final:one"))
+    transport.deliver(.string("done")) // terminal at t=100
+    _ = await pushPollPeek(session) { $0.committedDelta == "one" }
+    try? await Task.sleep(nanoseconds: 50_000_000)
+
+    let finished = LockedBox(false)
+    let stopTask = Task { () -> Result<LiveStreamStep, Error> in
+        let result: Result<LiveStreamStep, Error>
+        do { result = .success(try await session.stop()) }
+        catch { result = .failure(error) }
+        finished.withLock { $0 = true }
+        return result
+    }
+    let sawClose = await pushPollUntil {
+        transport.sentMessages.contains(.string("close"))
+    }
+    assert(sawClose, "Stop must send the close hook")
+
+    // Final at t=101.4 (inside the 1.5s window from the t=100
+    // terminal): the settle window re-anchors here, so drain cannot
+    // complete before t=102.9.
+    now.withLock { $0 = 101.4 }
+    transport.deliver(.string("final:two"))
+    _ = await pushPollPeek(session) { $0.committedDelta == "one two" }
+    try? await Task.sleep(nanoseconds: 150_000_000)
+    assert(!finished.value, "Stop must not complete before the extended settle window elapses")
+
+    // Past the original window (101.5) but inside the extended one.
+    now.withLock { $0 = 101.6 }
+    try? await Task.sleep(nanoseconds: 200_000_000)
+    assert(!finished.value, "Final within settle must extend the window past the original deadline")
+
+    now.withLock { $0 = 103.0 } // past latest final (101.4) + settle (1.5)
+    let completed = await pushPollFinished(finished)
+    assert(completed, "Stop must complete once the extended settle window elapses")
+    let result = await stopTask.value
+    guard case .success(let flushed) = result else {
+        assertionFailure("Extended-settle stop must succeed, got \(result)")
+        return
+    }
+    assert(flushed.committedDelta == "one two", "Trailing final must be included, got [\(flushed.committedDelta)]")
 }
 
 private func testPushBridgeZeroSettleCompletesAtTerminal() async throws {

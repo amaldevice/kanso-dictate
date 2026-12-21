@@ -71,9 +71,10 @@ public struct PushEventLiveSessionConfig: Sendable {
     public var socketCloseCompletesDrain: Bool
     /// After the first terminal event, drain stays open this long
     /// (per the injected clock) so a trailing final in a separate
-    /// message still lands before `stop()` completes (#76). Zero
-    /// completes at the terminal event. Receive-end always completes
-    /// immediately (nothing more can arrive).
+    /// message still lands before `stop()` completes (#76); a final
+    /// arriving during the window re-anchors it (activity-based).
+    /// Zero completes at the terminal event. Receive-end always
+    /// completes immediately (nothing more can arrive).
     public var terminalSettleInterval: TimeInterval
     /// When true, sends are paced so cumulative audio sent never runs
     /// more than ~1 s ahead of wall-clock since the socket opened
@@ -311,6 +312,15 @@ private actor PushEventBridgeState {
             latestPending = text
             if let language { latestLanguage = language }
         case .final(let text, let language):
+            if terminalSeen {
+                // Activity-based settle (#76): a final arriving after
+                // the terminal event re-anchors the settle window at
+                // this final, so trailing finals in separate messages
+                // extend the drain instead of being cut off by a
+                // window anchored only at the terminal. The overall
+                // stop timeout still bounds the wait.
+                terminalSeenAt = clock()
+            }
             if !text.isEmpty {
                 committedQueue.append(text)
             }
