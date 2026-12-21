@@ -29,6 +29,7 @@ func runLivePushBridgeTests() async throws {
     try await testPushBridgeSupersededSessionGuard()
     print("✔ Push bridge superseded-session guard verified")
     try await testPushBridgeSetupTimeout()
+    try await testPushBridgeSetupTimeoutBeforeOpen()
     try await testPushBridgeSetupCompleteBeforeDeadline()
     print("✔ Push bridge setup-ack deadline (#72) verified")
     try await testPushBridgeReceiveFailureDuringStopDrain()
@@ -687,6 +688,42 @@ private func testPushBridgeSetupTimeout() async throws {
     do { _ = try await session.process(chunk: [0.1]) }
     catch { thrown = error }
     assertNetworkError(thrown, "Late setupComplete must not resurrect a timed-out session")
+}
+
+private func testPushBridgeSetupTimeoutBeforeOpen() async throws {
+    // #72: the deadline also covers the connection phase: a socket that
+    // never opens must fail waitUntilOpen (measured from session start)
+    // instead of suspending forever.
+    let now = LockedBox<Double>(100)
+    let config = makeSetupGatedFixture(now: now)
+    let transport = FakeWebSocketTransport(opened: false)
+    let session = PushEventLiveSession(transport: transport, config: config)
+
+    let finished = LockedBox(false)
+    let openTask = Task { () -> Result<Void, Error> in
+        let result: Result<Void, Error>
+        do { try await session.waitUntilOpen(); result = .success(()) }
+        catch { result = .failure(error) }
+        finished.withLock { $0 = true }
+        return result
+    }
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    assert(!finished.value, "waitUntilOpen must block while connecting (before deadline)")
+    // Default setupTimeout is 10s; session started at t=100.
+    now.withLock { $0 = 111 }
+    let completed = await pushPollFinished(finished)
+    assert(completed, "waitUntilOpen must fail after setup deadline instead of hanging forever")
+    let result = await openTask.value
+    switch result {
+    case .success:
+        assertionFailure("Setup timeout before open must throw, got success")
+    case .failure(let error):
+        assertNetworkError(error, "Pre-open setup timeout must surface as STTError.networkError")
+        if let sttError = error as? STTError, case .networkError(let msg) = sttError {
+            assert(msg.contains("setup"), "Pre-open setup timeout error must mention setup, got [\(msg)]")
+        }
+    }
+    assert(transport.cancelCount >= 1, "Pre-open setup timeout must cancel transport, got \(transport.cancelCount)")
 }
 
 private func testPushBridgeSetupCompleteBeforeDeadline() async throws {

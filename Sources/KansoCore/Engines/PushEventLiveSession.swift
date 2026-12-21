@@ -34,7 +34,9 @@ public struct PushEventLiveSessionConfig: Sendable {
     public var stopTimeout: TimeInterval
     /// Bounded wait for the setup acknowledgement when
     /// `requiresSetupComplete` is true; measured from socket open via
-    /// the injected clock. Expiry latches a network error.
+    /// the injected clock — or, if the socket never opens, from
+    /// session start, so a hung connection phase is covered too.
+    /// Expiry latches a network error.
     public var setupTimeout: TimeInterval
     /// Parses one transport message into a transcript event. Throwing
     /// surfaces as `STTError.decodingError` (unless the error already is
@@ -75,8 +77,10 @@ public struct PushEventLiveSessionConfig: Sendable {
     /// more than ~1 s ahead of wall-clock since the socket opened
     /// (AssemblyAI's real-time streaming contract, #55).
     public var paceAudioToRealTime: Bool
-    /// Clock seam for pacing (injectable so pacing tests stay fast
-    /// and deterministic); defaults to `CFAbsoluteTimeGetCurrent`.
+    /// Clock seam for pacing/deadlines (injectable so pacing tests
+    /// stay fast and deterministic); defaults to the monotonic
+    /// `ProcessInfo.processInfo.systemUptime` (durations only, so a
+    /// wall-clock adjustment cannot stretch or skip a deadline).
     public var clock: @Sendable () -> TimeInterval
     /// Sleep seam for pacing delays; defaults to `Task.sleep`.
     public var sleeper: @Sendable (TimeInterval) async -> Void
@@ -94,7 +98,7 @@ public struct PushEventLiveSessionConfig: Sendable {
         socketCloseCompletesDrain: Bool = false,
         terminalSettleInterval: TimeInterval = 0,
         paceAudioToRealTime: Bool = false,
-        clock: @escaping @Sendable () -> TimeInterval = { CFAbsoluteTimeGetCurrent() },
+        clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         sleeper: @escaping @Sendable (TimeInterval) async -> Void = { seconds in
             let nanoseconds = UInt64(max(0, seconds) * 1_000_000_000)
             try? await Task.sleep(nanoseconds: nanoseconds)
@@ -127,6 +131,9 @@ private actor PushEventBridgeState {
     private let terminalSettleInterval: TimeInterval
     private let paceAudioToRealTime: Bool
     private let clock: @Sendable () -> TimeInterval
+    /// Injected-clock time at session creation: the setup deadline's
+    /// origin while the socket has not opened yet (#72).
+    private let startedAt: TimeInterval
 
     private(set) var socketOpen = false
     private var onOpenSent = false
@@ -166,7 +173,7 @@ private actor PushEventBridgeState {
         socketCloseCompletesDrain: Bool = false,
         terminalSettleInterval: TimeInterval = 0,
         paceAudioToRealTime: Bool = false,
-        clock: @escaping @Sendable () -> TimeInterval = { CFAbsoluteTimeGetCurrent() }
+        clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.sessionID = sessionID
         self.requiresSetupComplete = requiresSetupComplete
@@ -174,6 +181,7 @@ private actor PushEventBridgeState {
         self.terminalSettleInterval = terminalSettleInterval
         self.paceAudioToRealTime = paceAudioToRealTime
         self.clock = clock
+        self.startedAt = clock()
     }
 
     private var stoppedError: STTError {
@@ -214,13 +222,17 @@ private actor PushEventBridgeState {
         sentThrough >= seq
     }
 
-    /// True when a setup-gated provider opened the socket but its
-    /// setup acknowledgement never arrived within `timeout`
-    /// (measured from socket open via the injected clock).
+    /// True when a setup-gated provider's setup acknowledgement never
+    /// arrived within `timeout`: measured from socket open once open,
+    /// and from session start (`startedAt`) while the socket has not
+    /// opened yet, so the connection phase is covered too (#72).
     func setupTimeoutExpired(_ timeout: TimeInterval) -> Bool {
-        guard requiresSetupComplete, socketOpen, !setupCompleteSeen,
-              failure == nil, let socketOpenedAt else { return false }
-        return clock() - socketOpenedAt > timeout
+        guard requiresSetupComplete, !setupCompleteSeen, failure == nil else { return false }
+        let now = clock()
+        if socketOpen, let socketOpenedAt {
+            return now - socketOpenedAt > timeout
+        }
+        return !socketOpen && now - startedAt > timeout
     }
 
     func claimFlush() -> Bool {
@@ -462,6 +474,7 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
     public func waitUntilOpen() async throws {
         while true {
             if await state.socketOpen { return }
+            if let error = await setupTimeoutErrorIfExpired() { throw error }
             if let error = await state.terminalError { throw error }
             try await Task.sleep(nanoseconds: 5_000_000)
         }
@@ -585,15 +598,22 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
         }
     }
 
+    /// Latches and returns the setup-timeout error when the deadline
+    /// has expired (cancelling the transport so a hung connect/receive
+    /// unblocks); nil otherwise. Shared by `waitUntilOpen` (pre-open
+    /// phase) and `waitUntilSent` (post-open phase) (#72).
+    private func setupTimeoutErrorIfExpired() async -> STTError? {
+        guard await state.setupTimeoutExpired(config.setupTimeout) else { return nil }
+        let error = STTError.networkError("Live setup acknowledgement timed out")
+        await state.latchFailure(error)
+        await cancelTransportIfNeeded()
+        return error
+    }
+
     private func waitUntilSent(_ seq: Int) async throws {
         while true {
             if await state.isSentThrough(seq) { return }
-            if await state.setupTimeoutExpired(config.setupTimeout) {
-                let error = STTError.networkError("Live setup acknowledgement timed out")
-                await state.latchFailure(error)
-                await cancelTransportIfNeeded()
-                throw error
-            }
+            if let error = await setupTimeoutErrorIfExpired() { throw error }
             if let error = await state.terminalError { throw error }
             try await Task.sleep(nanoseconds: 5_000_000)
         }
