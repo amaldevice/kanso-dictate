@@ -128,7 +128,8 @@ private func stopElevenLabsSession(
 ) async {
     let task = Task { try? await session.stop() }
     _ = await elPollUntil { elSentAudioChunks(transport).contains(where: elIsCommitChunk) }
-    transport.simulateServerClose()
+    // Clean server-side termination: receive-end completes the drain.
+    transport.simulateCleanServerClose()
     _ = await task.value
 }
 
@@ -211,6 +212,7 @@ private final class ElevenLabsFakeTransport: WebSocketTransport, @unchecked Send
         var opened = false
         var cancelled = false
         var serverClosed = false
+        var abnormalServerClose = false
         var cancelCount = 0
         var sent: [WebSocketMessage] = []
         var buffered: [WebSocketMessage] = []
@@ -281,7 +283,12 @@ private final class ElevenLabsFakeTransport: WebSocketTransport, @unchecked Send
                 } else if state.cancelled {
                     failure = STTError.networkError("transport cancelled")
                 } else if state.serverClosed {
-                    failure = STTError.networkError("socket closed by server")
+                    // Clean close surfaces as CancellationError (the
+                    // production transport's normal-close signal); an
+                    // abnormal drop as WebSocketAbnormalCloseError.
+                    failure = state.abnormalServerClose
+                        ? WebSocketAbnormalCloseError(closeCode: 1006)
+                        : CancellationError()
                 } else if !state.buffered.isEmpty {
                     immediate = state.buffered.removeFirst()
                 } else {
@@ -335,14 +342,29 @@ private final class ElevenLabsFakeTransport: WebSocketTransport, @unchecked Send
         waiter?.resume(returning: message)
     }
 
+    /// Abnormal server-side drop (no close frame): pending receives
+    /// get `WebSocketAbnormalCloseError`.
     func simulateServerClose() {
+        simulateServerClose(abnormal: true)
+    }
+
+    /// Clean server termination ending the session: pending
+    /// receives get `CancellationError`.
+    func simulateCleanServerClose() {
+        simulateServerClose(abnormal: false)
+    }
+
+    private func simulateServerClose(abnormal: Bool) {
         var receiveWaiters: [CheckedContinuation<WebSocketMessage, Error>] = []
         box.withLock { state in
             state.serverClosed = true
+            state.abnormalServerClose = abnormal
             receiveWaiters = state.receiveWaiters
             state.receiveWaiters = []
         }
-        let error = STTError.networkError("socket closed by server")
+        let error: Error = abnormal
+            ? WebSocketAbnormalCloseError(closeCode: 1006)
+            : CancellationError()
         receiveWaiters.forEach { $0.resume(throwing: error) }
     }
 

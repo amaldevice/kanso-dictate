@@ -34,6 +34,8 @@ func runLivePushBridgeTests() async throws {
     print("✔ Push bridge setup-ack deadline (#72) verified")
     try await testPushBridgeReceiveFailureDuringStopDrain()
     try await testPushBridgeTerminalThenReceiveFailureDuringStop()
+    try await testPushBridgeAbnormalCloseAfterTerminalDuringSettle()
+    try await testPushBridgeCleanCloseCompletesSocketCloseDrain()
     print("✔ Push bridge abnormal disconnect during stop drain (#73) verified")
     try await testPushBridgeTerminalSettleWindow()
     try await testPushBridgeZeroSettleCompletesAtTerminal()
@@ -816,6 +818,79 @@ private func testPushBridgeTerminalThenReceiveFailureDuringStop() async throws {
         return
     }
     assert(step.committedDelta == "one", "Stop after terminal must flush buffered finals, got [\(step.committedDelta)]")
+}
+
+private func testPushBridgeAbnormalCloseAfterTerminalDuringSettle() async throws {
+    // #76 settle bypass: an abnormal socket close during the settle
+    // window must fail stop() even though the terminal event already
+    // arrived — the settle exists to collect trailing finals, and an
+    // abnormal close means more may have been lost.
+    let now = LockedBox<Double>(100)
+    let transport = FakeWebSocketTransport(opened: true)
+    let session = PushEventLiveSession(
+        transport: transport,
+        config: makeSettlingFixtureConfig(now: now, settle: 2)
+    )
+    try await session.waitUntilOpen()
+    _ = try await session.process(chunk: [0.1])
+    transport.deliver(.string("final:one"))
+    transport.deliver(.string("done")) // terminal at t=100
+    _ = await pushPollPeek(session) { $0.committedDelta == "one" }
+    try? await Task.sleep(nanoseconds: 50_000_000)
+
+    let stopTask = Task { () -> Result<LiveStreamStep, Error> in
+        do { return .success(try await session.stop()) }
+        catch { return .failure(error) }
+    }
+    let sawClose = await pushPollUntil {
+        transport.sentMessages.contains(.string("close"))
+    }
+    assert(sawClose, "Stop must send the close hook")
+
+    // Still inside the settle window (terminal at 100, settle 2s).
+    now.withLock { $0 = 100.5 }
+    transport.failReceive(with: WebSocketAbnormalCloseError(closeCode: 1006))
+    let result = await stopTask.value
+    switch result {
+    case .success(let step):
+        assertionFailure("Abnormal close during settle must throw, got success [\(step.committedDelta)]")
+    case .failure(let error):
+        assertNetworkError(error, "Abnormal close during settle must surface as STTError.networkError")
+        if let sttError = error as? STTError, case .networkError(let msg) = sttError {
+            assert(msg.contains("1006"), "Abnormal close error must carry the close code, got [\(msg)]")
+        }
+    }
+}
+
+private func testPushBridgeCleanCloseCompletesSocketCloseDrain() async throws {
+    // Clean server socket-close (the production transport surfaces
+    // normal/goingAway closes as CancellationError) is the documented
+    // drain-complete signal for socketCloseCompletesDrain providers:
+    // stop() succeeds with the buffered finals, no failure latched.
+    var config = makeFixtureConfig(stopTimeout: 2, closeMessages: [.string("close")])
+    config.socketCloseCompletesDrain = true
+    let (session, transport) = makeFixtureSession(config: config)
+    try await session.waitUntilOpen()
+    _ = try await session.process(chunk: [0.1])
+
+    let stopTask = Task { () -> Result<LiveStreamStep, Error> in
+        do { return .success(try await session.stop()) }
+        catch { return .failure(error) }
+    }
+    let sawClose = await pushPollUntil {
+        transport.sentMessages.contains(.string("close"))
+    }
+    assert(sawClose, "Stop must send the close hook")
+
+    transport.deliver(.string("final:tail words"))
+    _ = await pushPollPeek(session) { $0.committedDelta == "tail words" }
+    transport.failReceive(with: CancellationError())
+    let result = await stopTask.value
+    guard case .success(let flushed) = result else {
+        assertionFailure("Clean socket close must complete drain successfully, got \(result)")
+        return
+    }
+    assert(flushed.committedDelta == "tail words", "Stop after clean close must flush buffered finals, got [\(flushed.committedDelta)]")
 }
 
 // MARK: - Terminal settle window (#76)

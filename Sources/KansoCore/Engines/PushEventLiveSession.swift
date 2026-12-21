@@ -62,10 +62,12 @@ public struct PushEventLiveSessionConfig: Sendable {
     /// True only for providers whose contract completes the stop
     /// drain by the server terminating the socket after the close
     /// hook (no terminal event exists: Deepgram/AssemblyAI/Rev.ai).
-    /// For those, a receive failure while stopping is the legitimate
-    /// drain-complete signal. Default false: an abnormal disconnect
-    /// during drain latches and `stop()` throws (#73) instead of
-    /// returning the buffered prefix as complete.
+    /// For those, a generic receive failure while stopping is the
+    /// legitimate drain-complete signal; a clean socket close
+    /// (`CancellationError` from the transport) completes the drain
+    /// for every provider. An abnormal close
+    /// (`WebSocketAbnormalCloseError`) always force-latches and
+    /// `stop()` throws (#73/#76). Default false.
     public var socketCloseCompletesDrain: Bool
     /// After the first terminal event, drain stays open this long
     /// (per the injected clock) so a trailing final in a separate
@@ -351,6 +353,17 @@ private actor PushEventBridgeState {
         guard !stopped, failure == nil else { return }
         guard !transportCancelClaimed, !terminalSeen else { return }
         guard !(stopping && socketCloseCompletesDrain) else { return }
+        failure = error
+    }
+
+    /// Latches an abnormal socket close unconditionally — even while
+    /// stopping or after the terminal event (e.g. during the settle
+    /// window, where trailing finals may still be in flight and the
+    /// drop may have lost them) — unless our own transport cancel
+    /// already claimed the close, in which case the error is the
+    /// expected noise of that cancel.
+    func latchAbnormalClose(_ error: STTError) {
+        guard !stopped, failure == nil, !transportCancelClaimed else { return }
         failure = error
     }
 
@@ -706,6 +719,18 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
                 message = try await transport.receive()
             } catch {
                 if Task.isCancelled { break }
+                if error is CancellationError {
+                    // Clean socket close (the production transport
+                    // maps normal/going-away closes to
+                    // CancellationError): end the loop without
+                    // latching; `markReceiveEnded` below completes
+                    // any drain.
+                    break
+                }
+                if error is WebSocketAbnormalCloseError {
+                    await state.latchAbnormalClose(Self.mapTransportError(error))
+                    break
+                }
                 await state.latchTransportFailure(Self.mapTransportError(error))
                 break
             }
@@ -732,6 +757,9 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
 
     private static func mapTransportError(_ error: Error) -> STTError {
         if let sttError = error as? STTError { return sttError }
+        if let abnormal = error as? WebSocketAbnormalCloseError {
+            return .networkError("WebSocket closed abnormally (code \(abnormal.closeCode))")
+        }
         if error is CancellationError {
             return .networkError("Live session cancelled")
         }

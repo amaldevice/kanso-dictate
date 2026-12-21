@@ -159,6 +159,7 @@ private final class DeepgramFakeTransport: WebSocketTransport, @unchecked Sendab
         var opened = false
         var cancelled = false
         var serverClosed = false
+        var abnormalServerClose = false
         var cancelCount = 0
         var sent: [WebSocketMessage] = []
         var buffered: [WebSocketMessage] = []
@@ -229,7 +230,12 @@ private final class DeepgramFakeTransport: WebSocketTransport, @unchecked Sendab
                 } else if state.cancelled {
                     failure = STTError.networkError("transport cancelled")
                 } else if state.serverClosed {
-                    failure = STTError.networkError("socket closed by server")
+                    // Clean close surfaces as CancellationError (the
+                    // production transport's normal-close signal); an
+                    // abnormal drop as WebSocketAbnormalCloseError.
+                    failure = state.abnormalServerClose
+                        ? WebSocketAbnormalCloseError(closeCode: 1006)
+                        : CancellationError()
                 } else if !state.buffered.isEmpty {
                     immediate = state.buffered.removeFirst()
                 } else {
@@ -283,16 +289,30 @@ private final class DeepgramFakeTransport: WebSocketTransport, @unchecked Sendab
         waiter?.resume(returning: message)
     }
 
-    /// Mimics the server terminating the connection: pending and future
-    /// receives fail, further sends fail.
+    /// Mimics the server cleanly terminating the connection after the
+    /// close hook (the drain-complete signal): pending receives get
+    /// `CancellationError`, further sends fail.
     func simulateServerClose() {
+        simulateServerClose(abnormal: false)
+    }
+
+    /// Mimics an abnormal mid-stream drop (no close frame): pending
+    /// receives get `WebSocketAbnormalCloseError`.
+    func simulateAbnormalServerClose() {
+        simulateServerClose(abnormal: true)
+    }
+
+    private func simulateServerClose(abnormal: Bool) {
         var receiveWaiters: [CheckedContinuation<WebSocketMessage, Error>] = []
         box.withLock { state in
             state.serverClosed = true
+            state.abnormalServerClose = abnormal
             receiveWaiters = state.receiveWaiters
             state.receiveWaiters = []
         }
-        let error = STTError.networkError("socket closed by server")
+        let error: Error = abnormal
+            ? WebSocketAbnormalCloseError(closeCode: 1006)
+            : CancellationError()
         receiveWaiters.forEach { $0.resume(throwing: error) }
     }
 
@@ -666,7 +686,7 @@ private func testDeepgramLiveMidStreamClosure() async throws {
 
     // Socket dies mid-dictation (not via our CloseStream): the failure
     // latches and surfaces, and stop rethrows it instead of succeeding.
-    transport.simulateServerClose()
+    transport.simulateAbnormalServerClose()
     var surfaced: Error?
     for _ in 0..<100 {
         do { _ = try await session.process(chunk: [0.1]) }

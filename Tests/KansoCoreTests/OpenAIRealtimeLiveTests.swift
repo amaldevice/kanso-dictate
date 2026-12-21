@@ -269,7 +269,7 @@ private final class OpenAIFakeTransport: WebSocketTransport, @unchecked Sendable
                 if state.cancelled {
                     failure = STTError.networkError("transport cancelled")
                 } else if state.serverClosed {
-                    failure = STTError.networkError("socket closed by server")
+                    failure = WebSocketAbnormalCloseError(closeCode: 1006)
                 } else if !state.buffered.isEmpty {
                     immediate = state.buffered.removeFirst()
                 } else {
@@ -329,7 +329,7 @@ private final class OpenAIFakeTransport: WebSocketTransport, @unchecked Sendable
             receiveWaiters = state.receiveWaiters
             state.receiveWaiters = []
         }
-        let error = STTError.networkError("socket closed by server")
+        let error = WebSocketAbnormalCloseError(closeCode: 1006)
         receiveWaiters.forEach { $0.resume(throwing: error) }
     }
 

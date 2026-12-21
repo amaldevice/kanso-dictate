@@ -30,6 +30,23 @@ public protocol WebSocketTransport: Sendable {
     func cancel()
 }
 
+/// The socket closed abnormally (not a normal/going-away close):
+/// carries the WebSocket close code's raw value (e.g. 1006 for an
+/// abrupt drop with no close frame). Thrown by the production
+/// transport's `receive()` when the recorded close is abnormal, so
+/// the push bridge can force-latch it even after a terminal event —
+/// trailing finals may have been lost in the drop. Clean closes are
+/// surfaced as `CancellationError` instead (see
+/// `URLSessionWebSocketTransport.receive()`).
+public struct WebSocketAbnormalCloseError: Error, Sendable, Equatable {
+    /// `URLSessionWebSocketTask.CloseCode.rawValue` of the close.
+    public let closeCode: Int
+
+    public init(closeCode: Int) {
+        self.closeCode = closeCode
+    }
+}
+
 /// Creates transports for a fully-built WebSocket request (URL + headers).
 public protocol WebSocketTransportFactory: Sendable {
     func makeTransport(request: URLRequest) throws -> any WebSocketTransport
@@ -92,6 +109,9 @@ public final class URLSessionWebSocketTransport: WebSocketTransport, @unchecked 
     private var isOpen = false
     private var openFailure: STTError?
     private var cancelled = false
+    /// First recorded close code (delegate `didClose`); classifies a
+    /// later `receive()` failure as clean vs abnormal.
+    private var recordedCloseCode: URLSessionWebSocketTask.CloseCode?
 
     public init(request: URLRequest, configuration: URLSessionConfiguration = .default) {
         let delegate = OpenDelegate()
@@ -155,6 +175,21 @@ public final class URLSessionWebSocketTransport: WebSocketTransport, @unchecked 
         } catch let error as STTError {
             throw error
         } catch {
+            // Classify by the recorded close outcome when there is
+            // one: a normal/going-away close is the clean
+            // end-of-stream signal (`CancellationError`, which the
+            // bridge treats as receive-end without latching); any
+            // other recorded code — including `.invalidConnection`
+            // (no handshake/close frame) — is abnormal and carries
+            // its raw value. No recorded close (failure without a
+            // delegate callback) keeps the plain network mapping.
+            let recorded: URLSessionWebSocketTask.CloseCode? = lock.withLock { recordedCloseCode }
+            if let recorded {
+                if recorded == .normalClosure || recorded == .goingAway {
+                    throw CancellationError()
+                }
+                throw WebSocketAbnormalCloseError(closeCode: recorded.rawValue)
+            }
             throw STTError.networkError(String(describing: error))
         }
     }
@@ -184,6 +219,12 @@ public final class URLSessionWebSocketTransport: WebSocketTransport, @unchecked 
 
     private func notifyClose(closeCode: URLSessionWebSocketTask.CloseCode) {
         let waiters: [CheckedContinuation<Void, Error>] = lock.withLock {
+            // Record the outcome always (first close wins) so a
+            // pending/future `receive()` failure can be classified
+            // clean vs abnormal even after a successful open.
+            if recordedCloseCode == nil {
+                recordedCloseCode = closeCode
+            }
             if !isOpen && openFailure == nil {
                 openFailure = STTError.networkError(
                     "WebSocket closed before opening (code \(closeCode.rawValue))"
