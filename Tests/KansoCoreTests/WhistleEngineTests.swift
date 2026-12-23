@@ -26,6 +26,9 @@ func runWhistleEngineTests() async throws {
     try await testWhistleFailedVariantLoadRetriesCleanly()
     try await testWhistleVariantSwitchDeferredMidLiveInsertion()
     print("✔ Whistle variant switching, serialization, retry, and live deferral verified")
+    try await testWhistleARBOIndonesianVariant()
+    try await testWhistleARBOOfflineAndRetryDownload()
+    print("✔ Whistle ARBO Indonesian variant metadata, keywords, offline, and retry verified")
 }
 
 private final class MockWhistleStreamSession: LiveStreamSession, @unchecked Sendable {
@@ -276,6 +279,8 @@ private final class MockWhistleRuntime: WhistleRuntime, @unchecked Sendable {
     private var _transcribeCount = 0
     private var _lastLanguage: String?
     private var _lastKeywords: [String] = []
+    private var _lastStreamLanguage: String?
+    private var _lastStreamKeywords: [String] = []
     let output: WhistleTranscriptionOutput
 
     init(text: String = "mock whistle transcript") {
@@ -286,6 +291,8 @@ private final class MockWhistleRuntime: WhistleRuntime, @unchecked Sendable {
     var transcribeCount: Int { lock.withLock { _transcribeCount } }
     var lastLanguage: String? { lock.withLock { _lastLanguage } }
     var lastKeywords: [String] { lock.withLock { _lastKeywords } }
+    var lastStreamLanguage: String? { lock.withLock { _lastStreamLanguage } }
+    var lastStreamKeywords: [String] { lock.withLock { _lastStreamKeywords } }
 
     // Stream-session scripting for actor lifecycle tests.
     var streamSteps: [LiveStreamStep] = []
@@ -296,7 +303,11 @@ private final class MockWhistleRuntime: WhistleRuntime, @unchecked Sendable {
 
     func makeStreamSession(language: String?, keywords: [String]) async throws -> any LiveStreamSession {
         let session = MockWhistleStreamSession(steps: streamSteps, finalStep: streamFinalStep)
-        lock.withLock { _sessions.append(session) }
+        lock.withLock {
+            _lastStreamLanguage = language
+            _lastStreamKeywords = keywords
+            _sessions.append(session)
+        }
         return session
     }
 
@@ -1223,4 +1234,141 @@ private func testWhistleVariantSwitchDeferredMidLiveInsertion() async throws {
     assert(records.first?.engineIdentifier == engineA.identifier,
            "History record must keep the engine that actually transcribed it")
     try? FileManager.default.removeItem(at: historyURL)
+}
+
+private func testWhistleARBOIndonesianVariant() async throws {
+    let arbo = WhistleModelVariant.whistleID
+    let original = WhistleModelVariant.whistle
+
+    // Exact pinned metadata from Issue #84.
+    assert(arbo.id == "whistle-id", "Expected id whistle-id, got \(arbo.id)")
+    assert(
+        arbo.downloadURL.absoluteString
+            == "https://huggingface.co/arbo-team/arbo-asr-id/resolve/9a16f5191f1bcbb44bccbd46dfb08fb392a612ee/whistle-id-v7-soup50.cact",
+        "Unexpected ARBO download URL: \(arbo.downloadURL.absoluteString)"
+    )
+    assert(
+        arbo.sha256 == "e8fdecde0e743b9867989fb1aa81b7d6e31985dcca95991f6927535ea670b009",
+        "Unexpected ARBO SHA-256: \(arbo.sha256)"
+    )
+    assert(arbo.approximateSize == "29.35 MB", "Expected size 29.35 MB, got \(arbo.approximateSize)")
+    assert(arbo.supportedLanguages == ["id", "en"], "Expected [id, en], got \(arbo.supportedLanguages)")
+    assert(arbo.id != original.id)
+    assert(arbo.relativePath != original.relativePath)
+    assert(arbo.filename != original.filename)
+    assert(arbo.engineIdentifier == "whistle.cactus.whistle-id")
+    assert(original.engineIdentifier == "whistle.cactus")
+
+    // Registry and lookup helper with safe fallback to original Whistle.
+    assert(WhistleModelVariant.allCases == [.whistle, .whistleID])
+    assert(WhistleModelVariant.variant(forID: nil) == .whistle)
+    assert(WhistleModelVariant.variant(forID: "") == .whistle)
+    assert(WhistleModelVariant.variant(forID: "unknown-variant") == .whistle)
+    assert(WhistleModelVariant.variant(forID: "whistle") == .whistle)
+    assert(WhistleModelVariant.variant(forID: "whistle-id") == .whistleID)
+
+    // Per-variant language validation & fallback to auto-detect.
+    assert(WhistleConfig(variant: .whistle, language: "id").language == nil)
+    assert(WhistleConfig(variant: .whistleID, language: "id").language == "id")
+    assert(WhistleConfig(variant: .whistleID, language: " id ").language == "id")
+    assert(WhistleConfig(variant: .whistleID, language: "en").language == "en")
+    assert(WhistleConfig(variant: .whistleID, language: "de").language == nil)
+
+    // Keywords are forwarded to the Indonesian variant in both batch and live stream paths.
+    let runtime = MockWhistleRuntime(text: "halo dunia")
+    runtime.streamSteps = [LiveStreamStep(committedDelta: "halo", pendingText: "dunia", language: "id")]
+    runtime.streamFinalStep = LiveStreamStep(committedDelta: " dunia", pendingText: "", language: "id")
+    let actor = WhistleTranscriptionActor { config in
+        assert(config.variant == .whistleID)
+        return runtime
+    }
+    let config = WhistleConfig(variant: .whistleID, language: "id", keywords: ["Kanso", "Bandung"])
+    let engine = WhistleEngine(config: config, actor: actor)
+    assert(engine.identifier == "whistle.cactus.whistle-id")
+    assert(engine.displayName.contains("29.35 MB"))
+    assert(!engine.displayName.contains("16.9 MB"))
+    assert(engine.isLocal == true)
+
+    let batch = try await engine.transcribe(samples: [Float](repeating: 0.1, count: 16_000))
+    assert(batch.text == "halo dunia")
+    assert(batch.engineIdentifier == "whistle.cactus.whistle-id")
+    assert(runtime.lastLanguage == "id")
+    assert(runtime.lastKeywords == ["Kanso", "Bandung"])
+
+    let stream = try await engine.makeLiveStreamSession(language: nil)
+    let step = try await stream.process(chunk: [Float](repeating: 0.1, count: 16_000))
+    assert(step.committedDelta == "halo")
+    let final = try await stream.stop()
+    assert(final.committedDelta == " dunia")
+    assert(runtime.lastStreamLanguage == "id")
+    assert(runtime.lastStreamKeywords == ["Kanso", "Bandung"])
+}
+
+private func testWhistleARBOOfflineAndRetryDownload() async throws {
+    // FIPS 180-4 SHA-256 of "abc" — independent known-good digest.
+    let payload = Data("abc".utf8)
+    let payloadSHA = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let variant = WhistleModelVariant(
+        id: "whistle-id-offline-test",
+        displayName: "Whistle Indonesian Test",
+        downloadURL: URL(string: "https://example.invalid/whistle-id.cact")!,
+        sha256: payloadSHA,
+        relativePath: "whistle-id-offline-test/whistle-id.cact",
+        approximateSize: "29.35 MB",
+        supportedLanguages: ["id", "en"]
+    )
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("kanso-whistle-arbo-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let config = WhistleConfig(variant: variant, downloadBase: root)
+
+    // Initially missing.
+    assert(WhistleModelDownloader.modelStatus(config: config) == .missing)
+
+    // Failed download produces clear error and leaves model missing so retry works.
+    final class FetchCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var _value = 0
+        func increment() { lock.withLock { _value += 1 } }
+        var value: Int { lock.withLock { _value } }
+    }
+    let fetchCount = FetchCounter()
+    do {
+        _ = try await WhistleModelDownloader.ensureModelDownloaded(config: config) { _ in
+            fetchCount.increment()
+            throw URLError(.notConnectedToInternet)
+        }
+        assertionFailure("Expected downloadFailed error")
+    } catch WhistleTranscriberError.downloadFailed(let reason) {
+        assert(!reason.isEmpty)
+    }
+    assert(fetchCount.value == 1)
+    assert(WhistleModelDownloader.modelStatus(config: config) == .missing)
+
+    // Retry succeeds and verifies checksum.
+    let downloadedURL = try await WhistleModelDownloader.ensureModelDownloaded(config: config) { _ in
+        fetchCount.increment()
+        return payload
+    }
+    assert(fetchCount.value == 2)
+    assert(downloadedURL == config.effectiveModelURL)
+    assert(WhistleModelDownloader.modelStatus(config: config) == .ready)
+
+    // Subsequent calls work completely offline (fetcher is never invoked).
+    let cachedURL = try await WhistleModelDownloader.ensureModelDownloaded(config: config) { _ in
+        fetchCount.increment()
+        throw URLError(.notConnectedToInternet)
+    }
+    assert(cachedURL == downloadedURL)
+    assert(fetchCount.value == 2, "Cached verified model must not hit network again")
+
+    // Corrupt file reports .invalid and can be repaired by retrying download.
+    try Data("corrupted".utf8).write(to: downloadedURL)
+    assert(WhistleModelDownloader.modelStatus(config: config) == .invalid)
+    _ = try await WhistleModelDownloader.ensureModelDownloaded(config: config) { _ in
+        fetchCount.increment()
+        return payload
+    }
+    assert(fetchCount.value == 3)
+    assert(WhistleModelDownloader.modelStatus(config: config) == .ready)
 }

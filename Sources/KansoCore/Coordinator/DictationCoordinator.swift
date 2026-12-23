@@ -29,6 +29,7 @@ public final class DictationCoordinator: ObservableObject {
     public nonisolated static let mistralRealtimeModelDefaultsKey = "mistral_realtime_model"
     public nonisolated static let geminiLiveModelDefaultsKey = "gemini_live_model"
     public nonisolated static let cloudflareLiveModelDefaultsKey = "cloudflare_live_model"
+    public nonisolated static let whistleModelVariantDefaultsKey = "whistle_model_variant"
 
     /// Resolves the live-insertion preference: the generalized key wins
     /// when present, otherwise the legacy Whistle-era value is preserved,
@@ -214,10 +215,11 @@ public final class DictationCoordinator: ObservableObject {
             )
             return WhisperKitEngine(config: config)
         case .whistle:
+            let variant = WhistleModelVariant.variant(forID: defaults.string(forKey: whistleModelVariantDefaultsKey))
             // WhistleConfig drops unsupported language codes to auto-detect.
             let language = defaults.string(forKey: "whistle_language")
             let keywords = WhistleConfig.parseKeywords(defaults.string(forKey: "whistle_keywords") ?? "")
-            return WhistleEngine(config: WhistleConfig(language: language, keywords: keywords))
+            return WhistleEngine(config: WhistleConfig(variant: variant, language: language, keywords: keywords))
         case .remote:
             let baseURLStr = defaults.string(forKey: "stt_base_url") ?? "https://api.groq.com/openai/v1"
             let rawKey = defaults.string(forKey: "stt_api_key")?.trimmingCharacters(in: .whitespacesAndNewlines)
