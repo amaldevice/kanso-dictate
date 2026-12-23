@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import KansoCore
 
@@ -18,6 +19,13 @@ func runWhistleEngineTests() async throws {
     try testWhistleStreamOutputParsing()
     try await testWhistleStreamSessionLifecycle()
     print("✔ Whistle stream output parsing and session lifecycle verified")
+    try await testWhistleVariantEngineIdentifiers()
+    try await testWhistleVariantSwitchingAndNoReloadForSameVariant()
+    try await testWhistleConcurrentDifferentVariantsUseOwnModel()
+    try await testWhistleLoadSerializedWithTranscribeAndStreamCalls()
+    try await testWhistleFailedVariantLoadRetriesCleanly()
+    try await testWhistleVariantSwitchDeferredMidLiveInsertion()
+    print("✔ Whistle variant switching, serialization, retry, and live deferral verified")
 }
 
 private final class MockWhistleStreamSession: LiveStreamSession, @unchecked Sendable {
@@ -701,4 +709,518 @@ private func testWhistleOutputParsing() throws {
     } catch WhistleTranscriberError.nativeError(let message) {
         assert(message == "engine exploded", "Got \(message)")
     }
+}
+
+private func makeTestVariant(id: String, languages: [String] = ["en", "id"]) -> WhistleModelVariant {
+    WhistleModelVariant(
+        id: id,
+        displayName: "Variant \(id)",
+        downloadURL: URL(string: "https://example.com/\(id).cact")!,
+        sha256: String(repeating: id == "a" ? "a" : "b", count: 64),
+        relativePath: "\(id)/\(id).cact",
+        approximateSize: "1.0 MB",
+        supportedLanguages: languages
+    )
+}
+
+private func testWhistleVariantEngineIdentifiers() async throws {
+    let defaultEngine = WhistleEngine(config: WhistleConfig(variant: .whistle))
+    let altVariant = makeTestVariant(id: "alt-id")
+    let altEngine = WhistleEngine(config: WhistleConfig(variant: altVariant))
+
+    assert(defaultEngine.identifier == "whistle.cactus",
+           "Default Whistle variant must preserve 'whistle.cactus', got \(defaultEngine.identifier)")
+    assert(altEngine.identifier != defaultEngine.identifier,
+           "Different Whistle variants must have distinct engine identifiers")
+    assert(altEngine.identifier == "whistle.cactus.alt-id",
+           "Non-default variant identifier should be namespaced, got \(altEngine.identifier)")
+}
+
+private func testWhistleVariantSwitchingAndNoReloadForSameVariant() async throws {
+    let variantA = makeTestVariant(id: "a")
+    let variantB = makeTestVariant(id: "b")
+    let loadedIDs = LockedBox<[String]>([])
+    let runtimeA = MockWhistleRuntime(text: "from-a")
+    let runtimeB = MockWhistleRuntime(text: "from-b")
+
+    let actor = WhistleTranscriptionActor { config in
+        loadedIDs.withLock { $0.append(config.variant.id) }
+        return config.variant.id == "a" ? runtimeA : runtimeB
+    }
+    let engineA = WhistleEngine(config: WhistleConfig(variant: variantA), actor: actor)
+    let engineB = WhistleEngine(config: WhistleConfig(variant: variantB), actor: actor)
+
+    let r1 = try await engineA.transcribe(samples: [0.1, 0.2])
+    let r2 = try await engineA.transcribe(samples: [0.3, 0.4])
+    assert(r1.text == "from-a" && r2.text == "from-a")
+    assert(loadedIDs.value == ["a"], "Requesting the same variant must not reload, got \(loadedIDs.value)")
+    assert(runtimeA.unloadCount == 0)
+
+    let r3 = try await engineB.transcribe(samples: [0.5, 0.6])
+    assert(r3.text == "from-b", "Switching variant must transcribe with the new model, got \(r3.text)")
+    assert(r3.engineIdentifier == engineB.identifier)
+    assert(loadedIDs.value == ["a", "b"], "Switching variant must load variant B, got \(loadedIDs.value)")
+    assert(runtimeA.unloadCount == 1, "Previous runtime must be unloaded when switching variants")
+
+    let r4 = try await engineB.transcribe(samples: [0.7])
+    assert(r4.text == "from-b")
+    assert(loadedIDs.value == ["a", "b"], "Staying on variant B must not reload, got \(loadedIDs.value)")
+}
+
+private func testWhistleConcurrentDifferentVariantsUseOwnModel() async throws {
+    let variantA = makeTestVariant(id: "a")
+    let variantB = makeTestVariant(id: "b")
+    let runtimeA = MockWhistleRuntime(text: "model-a")
+    let runtimeB = MockWhistleRuntime(text: "model-b")
+
+    let actor = WhistleTranscriptionActor { config in
+        try? await Task.sleep(nanoseconds: 5_000_000)
+        return config.variant.id == "a" ? runtimeA : runtimeB
+    }
+    let engineA = WhistleEngine(config: WhistleConfig(variant: variantA), actor: actor)
+    let engineB = WhistleEngine(config: WhistleConfig(variant: variantB), actor: actor)
+
+    try await withThrowingTaskGroup(of: (String, String).self) { group in
+        for i in 0..<12 {
+            let useA = (i % 2 == 0)
+            let expected = useA ? "model-a" : "model-b"
+            let engine = useA ? engineA : engineB
+            group.addTask {
+                let result = try await engine.transcribe(samples: [0.1, 0.2])
+                return (expected, result.text)
+            }
+        }
+        for try await (expected, actual) in group {
+            assert(actual == expected, "Concurrent call transcribed with wrong model: expected \(expected), got \(actual)")
+        }
+    }
+}
+
+private final class SignalGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entered = false
+    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+    private var released = false
+
+    func enterAndWait() async {
+        lock.withLock {
+            entered = true
+            let waiters = enteredWaiters
+            enteredWaiters.removeAll()
+            for w in waiters { w.resume() }
+        }
+        await withCheckedContinuation { continuation in
+            let alreadyReleased = lock.withLock {
+                if released { return true }
+                releaseWaiters.append(continuation)
+                return false
+            }
+            if alreadyReleased { continuation.resume() }
+        }
+    }
+
+    func waitUntilEntered() async {
+        await withCheckedContinuation { continuation in
+            let alreadyEntered = lock.withLock {
+                if entered { return true }
+                enteredWaiters.append(continuation)
+                return false
+            }
+            if alreadyEntered { continuation.resume() }
+        }
+    }
+
+    func release() {
+        let waiters = lock.withLock {
+            released = true
+            let w = releaseWaiters
+            releaseWaiters.removeAll()
+            return w
+        }
+        for w in waiters { w.resume() }
+    }
+}
+
+private final class SerializationProbeRuntime: WhistleRuntime, @unchecked Sendable {
+    let label: String
+    let activeNativeCalls: LockedBox<Int>
+    let activeLoads: LockedBox<Int>
+    let overlapDetected: LockedBox<Bool>
+    let transcribeGate: SignalGate?
+    let processGate: SignalGate?
+    let stopGate: SignalGate?
+
+    init(
+        label: String,
+        activeNativeCalls: LockedBox<Int>,
+        activeLoads: LockedBox<Int>,
+        overlapDetected: LockedBox<Bool>,
+        transcribeGate: SignalGate? = nil,
+        processGate: SignalGate? = nil,
+        stopGate: SignalGate? = nil
+    ) {
+        self.label = label
+        self.activeNativeCalls = activeNativeCalls
+        self.activeLoads = activeLoads
+        self.overlapDetected = overlapDetected
+        self.transcribeGate = transcribeGate
+        self.processGate = processGate
+        self.stopGate = stopGate
+    }
+
+    private func enterNative() {
+        activeNativeCalls.withLock { $0 += 1 }
+        if activeLoads.value > 0 { overlapDetected.withLock { $0 = true } }
+    }
+
+    private func exitNative() {
+        activeNativeCalls.withLock { $0 -= 1 }
+    }
+
+    func transcribe(
+        audioSamples: [Float],
+        language: String?,
+        keywords: [String]
+    ) async throws -> WhistleTranscriptionOutput {
+        enterNative()
+        defer { exitNative() }
+        if let transcribeGate { await transcribeGate.enterAndWait() }
+        return WhistleTranscriptionOutput(text: label, language: "en")
+    }
+
+    func makeStreamSession(language: String?, keywords: [String]) async throws -> any LiveStreamSession {
+        SerializationProbeStreamSession(
+            activeNativeCalls: activeNativeCalls,
+            activeLoads: activeLoads,
+            overlapDetected: overlapDetected,
+            processGate: processGate,
+            stopGate: stopGate
+        )
+    }
+
+    func unloadModels() async {}
+}
+
+private final class SerializationProbeStreamSession: LiveStreamSession, @unchecked Sendable {
+    let activeNativeCalls: LockedBox<Int>
+    let activeLoads: LockedBox<Int>
+    let overlapDetected: LockedBox<Bool>
+    let processGate: SignalGate?
+    let stopGate: SignalGate?
+
+    init(
+        activeNativeCalls: LockedBox<Int>,
+        activeLoads: LockedBox<Int>,
+        overlapDetected: LockedBox<Bool>,
+        processGate: SignalGate?,
+        stopGate: SignalGate?
+    ) {
+        self.activeNativeCalls = activeNativeCalls
+        self.activeLoads = activeLoads
+        self.overlapDetected = overlapDetected
+        self.processGate = processGate
+        self.stopGate = stopGate
+    }
+
+    private func enterNative() {
+        activeNativeCalls.withLock { $0 += 1 }
+        if activeLoads.value > 0 { overlapDetected.withLock { $0 = true } }
+    }
+
+    private func exitNative() {
+        activeNativeCalls.withLock { $0 -= 1 }
+    }
+
+    func process(chunk: [Float]) async throws -> LiveStreamStep {
+        enterNative()
+        defer { exitNative() }
+        if let processGate { await processGate.enterAndWait() }
+        return LiveStreamStep(committedDelta: "chunk", pendingText: "", language: "en")
+    }
+
+    func stop() async throws -> LiveStreamStep {
+        enterNative()
+        defer { exitNative() }
+        if let stopGate { await stopGate.enterAndWait() }
+        return LiveStreamStep(committedDelta: "stop", pendingText: "", language: "en")
+    }
+}
+
+private func testWhistleLoadSerializedWithTranscribeAndStreamCalls() async throws {
+    let variantA = makeTestVariant(id: "a")
+    let variantB = makeTestVariant(id: "b")
+
+    // Case 1: load waits for in-flight transcribe()
+    do {
+        let activeNative = LockedBox(0)
+        let activeLoads = LockedBox(0)
+        let overlap = LockedBox(false)
+        let transcribeGate = SignalGate()
+        let loadStarted = LockedBox(false)
+
+        let actor = WhistleTranscriptionActor { config in
+            if config.variant.id == "b" {
+                loadStarted.withLock { $0 = true }
+            }
+            if activeNative.value > 0 { overlap.withLock { $0 = true } }
+            activeLoads.withLock { $0 += 1 }
+            defer { activeLoads.withLock { $0 -= 1 } }
+            return SerializationProbeRuntime(
+                label: config.variant.id,
+                activeNativeCalls: activeNative,
+                activeLoads: activeLoads,
+                overlapDetected: overlap,
+                transcribeGate: config.variant.id == "a" ? transcribeGate : nil
+            )
+        }
+        let engineA = WhistleEngine(config: WhistleConfig(variant: variantA), actor: actor)
+        let engineB = WhistleEngine(config: WhistleConfig(variant: variantB), actor: actor)
+
+        let tTranscribe = Task { try await engineA.transcribe(samples: [0.1]) }
+        await transcribeGate.waitUntilEntered()
+
+        let tSwitch = Task { try await engineB.transcribe(samples: [0.2]) }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        assert(!loadStarted.value, "Loader for variant B must wait for in-flight transcribe() on variant A")
+
+        transcribeGate.release()
+        let rA = try await tTranscribe.value
+        let rB = try await tSwitch.value
+        assert(rA.text == "a" && rB.text == "b")
+        assert(!overlap.value, "Model load must never overlap with transcribe()")
+    }
+
+    // Case 2: load waits for in-flight processStreamChunk()
+    do {
+        let activeNative = LockedBox(0)
+        let activeLoads = LockedBox(0)
+        let overlap = LockedBox(false)
+        let processGate = SignalGate()
+        let loadStarted = LockedBox(false)
+
+        let actor = WhistleTranscriptionActor { config in
+            if config.variant.id == "b" { loadStarted.withLock { $0 = true } }
+            if activeNative.value > 0 { overlap.withLock { $0 = true } }
+            activeLoads.withLock { $0 += 1 }
+            defer { activeLoads.withLock { $0 -= 1 } }
+            return SerializationProbeRuntime(
+                label: config.variant.id,
+                activeNativeCalls: activeNative,
+                activeLoads: activeLoads,
+                overlapDetected: overlap,
+                processGate: config.variant.id == "a" ? processGate : nil
+            )
+        }
+        let engineA = WhistleEngine(config: WhistleConfig(variant: variantA), actor: actor)
+        let engineB = WhistleEngine(config: WhistleConfig(variant: variantB), actor: actor)
+
+        let session = try await engineA.makeLiveStreamSession(language: nil)
+        let tChunk = Task { try await session.process(chunk: [0.1]) }
+        await processGate.waitUntilEntered()
+
+        let tSwitch = Task { try await engineB.transcribe(samples: [0.2]) }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        assert(!loadStarted.value, "Loader for variant B must wait for in-flight processStreamChunk()")
+
+        processGate.release()
+        _ = try await tChunk.value
+        let rB = try await tSwitch.value
+        assert(rB.text == "b")
+        assert(!overlap.value, "Model load must never overlap with processStreamChunk()")
+    }
+
+    // Case 3: load waits for in-flight stopStreamSession()
+    do {
+        let activeNative = LockedBox(0)
+        let activeLoads = LockedBox(0)
+        let overlap = LockedBox(false)
+        let stopGate = SignalGate()
+        let loadStarted = LockedBox(false)
+
+        let actor = WhistleTranscriptionActor { config in
+            if config.variant.id == "b" { loadStarted.withLock { $0 = true } }
+            if activeNative.value > 0 { overlap.withLock { $0 = true } }
+            activeLoads.withLock { $0 += 1 }
+            defer { activeLoads.withLock { $0 -= 1 } }
+            return SerializationProbeRuntime(
+                label: config.variant.id,
+                activeNativeCalls: activeNative,
+                activeLoads: activeLoads,
+                overlapDetected: overlap,
+                stopGate: config.variant.id == "a" ? stopGate : nil
+            )
+        }
+        let engineA = WhistleEngine(config: WhistleConfig(variant: variantA), actor: actor)
+        let engineB = WhistleEngine(config: WhistleConfig(variant: variantB), actor: actor)
+
+        let session = try await engineA.makeLiveStreamSession(language: nil)
+        let tStop = Task { try await session.stop() }
+        await stopGate.waitUntilEntered()
+
+        let tSwitch = Task { try await engineB.transcribe(samples: [0.2]) }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        assert(!loadStarted.value, "Loader for variant B must wait for in-flight stopStreamSession()")
+
+        stopGate.release()
+        _ = try await tStop.value
+        let rB = try await tSwitch.value
+        assert(rB.text == "b")
+        assert(!overlap.value, "Model load must never overlap with stopStreamSession()")
+    }
+}
+
+private func testWhistleFailedVariantLoadRetriesCleanly() async throws {
+    let variantA = makeTestVariant(id: "a")
+    let variantB = makeTestVariant(id: "b")
+    let runtimeA = MockWhistleRuntime(text: "from-a")
+    let runtimeB = MockWhistleRuntime(text: "from-b")
+    let shouldFailB = LockedBox(true)
+    let loadAttempts = LockedBox<[String]>([])
+
+    let actor = WhistleTranscriptionActor { config in
+        loadAttempts.withLock { $0.append(config.variant.id) }
+        if config.variant.id == "b" && shouldFailB.value {
+            throw WhistleTranscriberError.downloadFailed("network down")
+        }
+        return config.variant.id == "a" ? runtimeA : runtimeB
+    }
+    let engineA = WhistleEngine(config: WhistleConfig(variant: variantA), actor: actor)
+    let engineB = WhistleEngine(config: WhistleConfig(variant: variantB), actor: actor)
+
+    let first = try await engineA.transcribe(samples: [0.1])
+    assert(first.text == "from-a")
+
+    do {
+        _ = try await engineB.transcribe(samples: [0.2])
+        assertionFailure("Expected downloadFailed when variant B fails to load")
+    } catch let error as WhistleTranscriberError {
+        assert(error == .downloadFailed("network down"), "Got \(error)")
+    }
+
+    let readyAfterFail = await actor.isReady
+    assert(!readyAfterFail, "Actor must return to uninitialized after failed variant load")
+
+    shouldFailB.withLock { $0 = false }
+    let retried = try await engineB.transcribe(samples: [0.3])
+    assert(retried.text == "from-b", "Next dictation must retry and succeed")
+    assert(loadAttempts.value == ["a", "b", "b"], "Got \(loadAttempts.value)")
+}
+
+private final class VariantSwitchMockRecorder: ChunkedAudioRecordingService, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isRecording = false
+    private var _emittedChunkCount = 0
+    private var continuation: AsyncStream<[Float]>.Continuation?
+
+    var isRecording: Bool { lock.withLock { _isRecording } }
+    var emittedChunkCount: Int { lock.withLock { _emittedChunkCount } }
+
+    func startRecording() throws {
+        lock.withLock { _isRecording = true }
+    }
+
+    func stopRecording() throws -> AudioRecording {
+        let cont = lock.withLock { () -> AsyncStream<[Float]>.Continuation? in
+            _isRecording = false
+            let c = continuation
+            continuation = nil
+            return c
+        }
+        cont?.finish()
+        let samples = [Float](repeating: 0.1, count: 16_000)
+        let wav = WAVWriter.createWAVData(from: samples, sampleRate: 16_000, channels: 1)
+        return AudioRecording(wavData: wav, samples: samples, durationSeconds: 1.0)
+    }
+
+    func makeChunkStream(chunkSize: Int) -> AsyncStream<[Float]> {
+        AsyncStream { cont in
+            lock.withLock { continuation = cont }
+        }
+    }
+
+    func emitChunk(_ chunk: [Float]) {
+        let cont = lock.withLock { () -> AsyncStream<[Float]>.Continuation? in
+            _emittedChunkCount += 1
+            return continuation
+        }
+        cont?.yield(chunk)
+    }
+}
+
+private func testWhistleVariantSwitchDeferredMidLiveInsertion() async throws {
+    let variantA = WhistleModelVariant.whistle
+    let variantB = makeTestVariant(id: "whistle-id")
+    let runtimeA = MockWhistleRuntime(text: "FULL BATCH A")
+    runtimeA.streamSteps = [LiveStreamStep(committedDelta: "halo dunia", pendingText: "", language: "id")]
+    runtimeA.streamFinalStep = LiveStreamStep(committedDelta: "", pendingText: "", language: "id")
+    let runtimeB = MockWhistleRuntime(text: "FULL BATCH B")
+
+    let sharedActor = WhistleTranscriptionActor { config in
+        config.variant.id == variantA.id ? runtimeA : runtimeB
+    }
+    let engineA = WhistleEngine(config: WhistleConfig(variant: variantA), actor: sharedActor)
+    let engineB = WhistleEngine(config: WhistleConfig(variant: variantB), actor: sharedActor)
+
+    let recorder = VariantSwitchMockRecorder()
+    let pasteboard = NSPasteboard.withUniqueName()
+    let injector = TextInjector(
+        restoreDelayMs: 50,
+        pasteboard: pasteboard,
+        frontmostPIDProvider: { 4242 }
+    )
+    let historyURL = FileManager.default.temporaryDirectory
+        .appendingPathComponent("kanso-whistle-switch-\(UUID().uuidString).json")
+    let history = HistoryStore(fileURL: historyURL)
+    let coordinator = await MainActor.run {
+        let c = DictationCoordinator(
+            recorder: recorder,
+            injector: injector,
+            historyStore: history,
+            activeEngine: engineA
+        )
+        c.liveInsertionEnabled = true
+        return c
+    }
+
+    await MainActor.run { coordinator.startDictation() }
+    // Give the live loop a moment to attach its chunk stream.
+    try await Task.sleep(nanoseconds: 25_000_000)
+    recorder.emitChunk([Float](repeating: 0.2, count: 16_000))
+
+    // Wait until live insertion has actually inserted the delta.
+    for _ in 0..<100 {
+        let text = await MainActor.run { coordinator.liveInsertedText }
+        if text.contains("halo dunia") { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
+    let insertedBeforeSwitch = await MainActor.run { coordinator.liveInsertedText }
+    assert(insertedBeforeSwitch.contains("halo dunia"), "Expected live delta inserted before switch, got '\(insertedBeforeSwitch)'")
+
+    // Switch Whistle variant mid-live-insertion: must defer until finish.
+    await MainActor.run {
+        coordinator.setEngine(engineB)
+        assert(coordinator.activeEngine.identifier == engineA.identifier,
+               "Variant switch must be deferred mid-live-insertion")
+    }
+
+    await MainActor.run { coordinator.stopDictation() }
+    for _ in 0..<100 {
+        let isIdle = await MainActor.run { coordinator.state == .idle }
+        if isIdle { break }
+        try await Task.sleep(nanoseconds: 10_000_000)
+    }
+
+    let finalState = await MainActor.run { (coordinator.state, coordinator.activeEngine.identifier) }
+    assert(finalState.0 == .idle, "Coordinator must return to idle")
+    assert(finalState.1 == engineB.identifier,
+           "Deferred Whistle variant switch must apply once live insertion finishes, got \(finalState.1)")
+    assert(runtimeA.transcribeCount == 0 && runtimeB.transcribeCount == 0,
+           "Batch path must NOT run on top of live insertion")
+    let records = await MainActor.run { history.records }
+    assert(records.count == 1, "Expected 1 history record, got \(records.count)")
+    assert(records.first?.text == "halo dunia", "Expected live text without double-paste, got '\(records.first?.text ?? "")'")
+    assert(records.first?.engineIdentifier == engineA.identifier,
+           "History record must keep the engine that actually transcribed it")
+    try? FileManager.default.removeItem(at: historyURL)
 }

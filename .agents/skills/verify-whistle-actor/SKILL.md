@@ -11,16 +11,20 @@ Checks whether Swift actor reentrancy allows `runtime.unloadModels()` to execute
 
 1. **`StaleHandleNeverStopsNew`** — Calling `stopStreamSession(id:)` with an older stream ID never stops a newer active stream.
    - *Status at sync commit:* **Holds** (`activeStreamID == id` guards `stopStreamSession`).
-2. **`NoUnloadDuringProcess`** — `runtime.unloadModels()` never runs concurrently with an in-flight `session.process(chunk:)`.
-   - *Harm if broken:* Concurrent native C++ access while models are unloading risks a crash or use-after-free.
-   - *Status at sync commit:* **Holds** (`unload()` calls `waitForActiveProcesses()` before stopping the stream or unloading models).
+2. **`NoUnloadDuringProcess`** — `runtime.unloadModels()` and `loader(config)` never run concurrently with an in-flight `transcribe(...)`, `session.process(chunk:)`, or `session.stop()` call.
+   - *Harm if broken:* Concurrent native C++ access while models are unloading or reloading risks a crash or use-after-free.
+   - *Status at sync commit:* **Holds** (`beginLoad` and `unload()` transition state synchronously, detach active stream handles, and call `waitForActiveProcesses()` before stopping the stream, unloading models, or loading the next variant; verified with TLC: 55 states, 157 steps).
 
 ## Coverage record
 
-- **Sync commit:** `b9ffeda`
+- **Sync commit:** `#83`
 - **Covered file and functions:**
   - `Sources/KansoCore/Engines/WhistleEngine.swift`:
-    - `WhistleTranscriptionActor.makeStreamSession(language:keywords:)`
+    - `WhistleTranscriptionActor.initialize(config:)`
+    - `WhistleTranscriptionActor.beginLoad(config:replacing:)`
+    - `WhistleTranscriptionActor.ensureRuntime(for:)`
+    - `WhistleTranscriptionActor.transcribe(audioSamples:language:keywords:config:)`
+    - `WhistleTranscriptionActor.makeStreamSession(language:keywords:config:)`
     - `WhistleTranscriptionActor.processStreamChunk(id:chunk:)`
     - `WhistleTranscriptionActor.stopStreamSession(id:)`
     - `WhistleTranscriptionActor.unload()`
