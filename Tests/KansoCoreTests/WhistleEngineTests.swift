@@ -4,6 +4,7 @@ import KansoCore
 func runWhistleEngineTests() async throws {
     testWhistleConfigModelResolution()
     testWhistleSupportedLanguages()
+    testWhistleVariantIsolationAndLanguageValidation()
     testWhistleKeywordParsing()
     try testWhistleOutputParsing()
     print("✔ Whistle config, languages, keywords, and output parsing verified")
@@ -12,6 +13,7 @@ func runWhistleEngineTests() async throws {
     try await testWhistleEngineForwardingAndAudioData()
     print("✔ Whistle actor lifecycle, coalescing, and engine forwarding verified")
     try await testWhistleModelDownloader()
+    try await testWhistleVariantDownloaderIsolation()
     print("✔ Whistle model downloader verification verified")
     try testWhistleStreamOutputParsing()
     try await testWhistleStreamSessionLifecycle()
@@ -473,23 +475,40 @@ private func testWhistleConfigModelResolution() {
         "Default download base must be the app models directory, got \(WhistleConfig.defaultDownloadBase.path)"
     )
     assert(
-        WhistleConfig.pinnedModelSHA256.count == 64,
+        WhistleModelVariant.whistle.sha256.count == 64,
         "Pinned model SHA-256 must be a 64-char hex digest"
     )
+    assert(
+        WhistleConfig().variant == .whistle,
+        "Default WhistleConfig must use the original Whistle variant"
+    )
+    assert(
+        WhistleModelVariant.whistle.downloadURL.absoluteString
+            == "https://huggingface.co/Cactus-Compute/whistle/resolve/88cb00eeb8928ddbcd410b491584f938ba030b07/whistle.cact",
+        "Default variant download URL must match original pinned URL"
+    )
+    assert(
+        WhistleModelVariant.whistle.sha256
+            == "b6e02f048568ac5d01a2042556c658061e699acbc0aa2a1439f52f3d461dffeb",
+        "Default variant SHA-256 must match original pinned checksum"
+    )
+    assert(WhistleModelVariant.whistle.approximateSize == "16.9 MB")
+    assert(WhistleModelVariant.whistle.relativePath == "whistle/whistle.cact")
 }
 
 private func testWhistleSupportedLanguages() {
+    let defaultVariant = WhistleModelVariant.whistle
     assert(
-        WhistleConfig.supportedLanguages == ["en", "de", "fr", "es", "it", "nl", "pl"],
-        "Supported languages must be exactly Whistle's seven, got \(WhistleConfig.supportedLanguages)"
+        defaultVariant.supportedLanguages == ["en", "de", "fr", "es", "it", "nl", "pl"],
+        "Supported languages must be exactly Whistle's seven, got \(defaultVariant.supportedLanguages)"
     )
-    assert(WhistleConfig.isSupportedLanguage("en"))
-    assert(WhistleConfig.isSupportedLanguage("de"))
-    assert(WhistleConfig.isSupportedLanguage("pl"))
-    assert(!WhistleConfig.isSupportedLanguage("id"), "Indonesian is not supported by Whistle")
-    assert(!WhistleConfig.isSupportedLanguage("ja"), "Japanese is not supported by Whistle")
-    assert(!WhistleConfig.isSupportedLanguage(""), "Empty language code must not be supported")
-    assert(!WhistleConfig.isSupportedLanguage("EN"), "Language matching is case-sensitive on lowercase codes")
+    assert(defaultVariant.isSupportedLanguage("en"))
+    assert(defaultVariant.isSupportedLanguage("de"))
+    assert(defaultVariant.isSupportedLanguage("pl"))
+    assert(!defaultVariant.isSupportedLanguage("id"), "Indonesian is not supported by Whistle")
+    assert(!defaultVariant.isSupportedLanguage("ja"), "Japanese is not supported by Whistle")
+    assert(!defaultVariant.isSupportedLanguage(""), "Empty language code must not be supported")
+    assert(!defaultVariant.isSupportedLanguage("EN"), "Language matching is case-sensitive on lowercase codes")
 
     // Config construction drops unsupported codes to auto-detect instead of
     // forwarding a language the model cannot honour.
@@ -498,6 +517,129 @@ private func testWhistleSupportedLanguages() {
     assert(WhistleConfig(language: " fr ").language == "fr", "Config language must be trimmed")
     assert(WhistleConfig(language: "  ").language == nil)
     assert(WhistleConfig(language: nil).language == nil)
+}
+
+private func testWhistleVariantIsolationAndLanguageValidation() {
+    let otherVariant = WhistleModelVariant(
+        id: "alt-test",
+        displayName: "Alt Test",
+        downloadURL: URL(string: "https://example.com/alt-test.cact")!,
+        sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        relativePath: "alt-test/alt-test.cact",
+        approximateSize: "1.0 MB",
+        supportedLanguages: ["id", "en"]
+    )
+    let base = URL(fileURLWithPath: "/tmp/kanso-variant-models", isDirectory: true)
+    let defaultConfig = WhistleConfig(variant: .whistle, downloadBase: base, language: "id")
+    let otherConfig = WhistleConfig(variant: otherVariant, downloadBase: base, language: "id")
+
+    assert(
+        defaultConfig.effectiveModelURL != otherConfig.effectiveModelURL,
+        "Two variants must not share a model file path under downloadBase"
+    )
+    assert(
+        defaultConfig.effectiveModelURL.path == "/tmp/kanso-variant-models/whistle/whistle.cact",
+        "Default variant path must remain unchanged, got \(defaultConfig.effectiveModelURL.path)"
+    )
+    assert(
+        otherConfig.effectiveModelURL.path == "/tmp/kanso-variant-models/alt-test/alt-test.cact",
+        "Second variant must use its own relative path, got \(otherConfig.effectiveModelURL.path)"
+    )
+
+    let folder = URL(fileURLWithPath: "/tmp/kanso-explicit-folder", isDirectory: true)
+    assert(
+        WhistleConfig(variant: .whistle, modelFolder: folder).effectiveModelURL
+            != WhistleConfig(variant: otherVariant, modelFolder: folder).effectiveModelURL,
+        "Two variants must not share a model file path inside an explicit modelFolder"
+    )
+
+    assert(defaultConfig.language == nil, "Default variant must drop unsupported 'id' to auto-detect")
+    assert(otherConfig.language == "id", "Variant supporting 'id' must preserve it")
+    assert(WhistleConfig(variant: otherVariant, language: "de").language == nil,
+           "Variant must drop languages outside its own supported list")
+}
+
+private func testWhistleVariantDownloaderIsolation() async throws {
+    // FIPS 180-4 SHA-256 vectors — independent known-good values.
+    let dataA = Data("abc".utf8)
+    let shaA = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let dataB = Data("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".utf8)
+    let shaB = "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+    let urlA = URL(string: "https://example.com/variant-a.cact")!
+    let urlB = URL(string: "https://example.com/variant-b.cact")!
+
+    let variantA = WhistleModelVariant(
+        id: "variant-a",
+        displayName: "Variant A",
+        downloadURL: urlA,
+        sha256: shaA,
+        relativePath: "variant-a/model-a.cact",
+        approximateSize: "1.0 MB",
+        supportedLanguages: ["en"]
+    )
+    let variantB = WhistleModelVariant(
+        id: "variant-b",
+        displayName: "Variant B",
+        downloadURL: urlB,
+        sha256: shaB,
+        relativePath: "variant-b/model-b.cact",
+        approximateSize: "2.0 MB",
+        supportedLanguages: ["id", "en"]
+    )
+
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("kanso-whistle-variants-\(UUID().uuidString)", isDirectory: true)
+    let configA = WhistleConfig(variant: variantA, downloadBase: root)
+    let configB = WhistleConfig(variant: variantB, downloadBase: root)
+
+    // Downloader fetches each variant's own URL and verifies its own SHA-256.
+    let fetchedURLs = LockedBox<[URL]>([])
+    let downloadedA = try await WhistleModelDownloader.ensureModelDownloaded(
+        config: configA,
+        fetcher: { url in
+            fetchedURLs.withLock { $0.append(url) }
+            return dataA
+        }
+    )
+    assert(downloadedA == configA.effectiveModelURL)
+    assert(fetchedURLs.value == [urlA], "Downloader must fetch variantA's URL, got \(fetchedURLs.value)")
+    assert(WhistleModelDownloader.modelStatus(config: configA) == .ready)
+    assert(WhistleModelDownloader.modelStatus(config: configB) == .missing,
+           "Downloading variantA must not satisfy variantB")
+
+    // VariantA's file copied into variantB's path must fail variantB's checksum.
+    try FileManager.default.createDirectory(
+        at: configB.effectiveModelURL.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+    )
+    try dataA.write(to: configB.effectiveModelURL)
+    assert(WhistleModelDownloader.modelStatus(config: configB) == .invalid,
+           "VariantA's bytes must not pass variantB's checksum verification")
+
+    // VariantB's downloader must also reject variantA's bytes from the network.
+    do {
+        _ = try await WhistleModelDownloader.ensureModelDownloaded(
+            config: configB,
+            fetcher: { url in
+                fetchedURLs.withLock { $0.append(url) }
+                return dataA
+            }
+        )
+        assertionFailure("Expected checksumMismatch when variantB receives variantA's bytes")
+    } catch let error as WhistleTranscriberError {
+        assert(error == .checksumMismatch(expected: shaB, actual: shaA), "Got \(error)")
+    }
+
+    // Fetching variantB's own bytes succeeds without disturbing variantA.
+    let downloadedB = try await WhistleModelDownloader.ensureModelDownloaded(
+        config: configB,
+        fetcher: { _ in dataB }
+    )
+    assert(downloadedB == configB.effectiveModelURL)
+    assert(downloadedB != downloadedA)
+    assert(WhistleModelDownloader.modelStatus(config: configA) == .ready)
+    assert(WhistleModelDownloader.modelStatus(config: configB) == .ready)
 }
 
 private func testWhistleKeywordParsing() {
