@@ -57,6 +57,11 @@ public struct WhistleModelVariant: Sendable, Equatable, Identifiable {
         supportedLanguages.contains(code)
     }
 
+    func resolvedLanguage(_ code: String?) -> String? {
+        let trimmed = code?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.flatMap { isSupportedLanguage($0) ? $0 : nil }
+    }
+
     public init(
         id: String,
         displayName: String,
@@ -149,10 +154,9 @@ public struct WhistleConfig: Sendable, Equatable {
         self.variant = variant
         self.modelFolder = modelFolder.map(WhisperKitConfig.normalizePathURL)
         self.downloadBase = WhisperKitConfig.normalizePathURL(downloadBase)
-        let trimmedLanguage = language?.trimmingCharacters(in: .whitespacesAndNewlines)
         // Unsupported codes (e.g. "id" on default Whistle) degrade to auto-detect
         // rather than being forwarded to a model that cannot honour them.
-        self.language = trimmedLanguage.flatMap { variant.isSupportedLanguage($0) ? $0 : nil }
+        self.language = variant.resolvedLanguage(language)
         self.keywords = Self.normalizedKeywords(keywords)
     }
 
@@ -333,6 +337,7 @@ public actor WhistleTranscriptionActor {
     private enum LoadingState {
         case uninitialized
         case initializing(id: UUID, variant: WhistleModelVariant, task: Task<Void, Error>)
+        case unloading(id: UUID, task: Task<Void, Never>)
         case ready(variant: WhistleModelVariant, runtime: any WhistleRuntime)
     }
 
@@ -380,6 +385,9 @@ public actor WhistleTranscriptionActor {
                     return
                 }
                 _ = try? await task.value
+                continue
+            case .unloading(_, let drainTask):
+                await drainTask.value
                 continue
             case .uninitialized:
                 let task = beginLoad(config: config, replacing: nil)
@@ -451,6 +459,9 @@ public actor WhistleTranscriptionActor {
                 throw WhistleTranscriberError.notInitialized
             }
             return loadedRuntime
+        case .unloading(_, let drainTask):
+            await drainTask.value
+            throw WhistleTranscriberError.notInitialized
         case .ready(_, let loadedRuntime):
             return loadedRuntime
         }
@@ -469,18 +480,20 @@ public actor WhistleTranscriptionActor {
         }
     }
 
+    private func runtime(for config: WhistleConfig?) async throws -> any WhistleRuntime {
+        if let config {
+            return try await ensureRuntime(for: config)
+        }
+        return try await resolvedRuntime()
+    }
+
     public func transcribe(
         audioSamples: [Float],
         language: String?,
         keywords: [String],
         config: WhistleConfig? = nil
     ) async throws -> WhistleTranscriptionOutput {
-        let runtime: any WhistleRuntime
-        if let config {
-            runtime = try await ensureRuntime(for: config)
-        } else {
-            runtime = try await resolvedRuntime()
-        }
+        let runtime = try await runtime(for: config)
 
         guard !audioSamples.isEmpty else {
             throw STTError.emptyAudioData
@@ -503,12 +516,7 @@ public actor WhistleTranscriptionActor {
         keywords: [String],
         config: WhistleConfig? = nil
     ) async throws -> any LiveStreamSession {
-        let runtime: any WhistleRuntime
-        if let config {
-            runtime = try await ensureRuntime(for: config)
-        } else {
-            runtime = try await resolvedRuntime()
-        }
+        let runtime = try await runtime(for: config)
         // Creation token: a concurrent make/unload/variant-switch supersedes
         // this call at either await point, and the loser stops its session and
         // throws instead of orphaning the winner's handle.
@@ -579,14 +587,28 @@ public actor WhistleTranscriptionActor {
         return try await session.stop()
     }
 
+    private func finishUnload(id: UUID) {
+        if case .unloading(let currentID, _) = state, currentID == id {
+            state = .uninitialized
+        }
+    }
+
     public func unload() async {
         switch state {
         case .uninitialized:
             return
         case .initializing(_, _, let task):
-            state = .uninitialized
             pendingStreamCreationID = nil
             task.cancel()
+            let drainID = UUID()
+            let drainTask = Task<Void, Never> {
+                _ = try? await task.value
+                self.finishUnload(id: drainID)
+            }
+            state = .unloading(id: drainID, task: drainTask)
+            await drainTask.value
+        case .unloading(_, let drainTask):
+            await drainTask.value
         case .ready(_, let runtime):
             state = .uninitialized
             pendingStreamCreationID = nil
@@ -623,7 +645,7 @@ extension WhistleEngine: LiveStreamingEngine {
     /// through the actor via the returned handle.
     public func makeLiveStreamSession(language: String?) async throws -> any LiveStreamSession {
         try await actor.makeStreamSession(
-            language: language ?? config.language,
+            language: config.variant.resolvedLanguage(language ?? config.language),
             keywords: config.keywords,
             config: config
         )
@@ -693,7 +715,7 @@ public final class WhistleEngine: SpeechToTextEngine, Sendable {
         let start = Date()
         let output = try await actor.transcribe(
             audioSamples: samples,
-            language: language ?? config.language,
+            language: config.variant.resolvedLanguage(language ?? config.language),
             keywords: config.keywords,
             config: config
         )
@@ -862,7 +884,7 @@ private final class CactusWhistleRuntime: WhistleRuntime, @unchecked Sendable {
 
     func unloadModels() async {
         // The C API exposes no model unload; reset engine session state.
-        // The weights stay resident for the process lifetime (16.9 MB).
+        // The weights stay resident for the process lifetime (varies by variant).
         cactus_reset()
     }
 

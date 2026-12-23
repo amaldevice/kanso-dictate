@@ -23,10 +23,13 @@ func runWhistleEngineTests() async throws {
     try await testWhistleVariantSwitchingAndNoReloadForSameVariant()
     try await testWhistleConcurrentDifferentVariantsUseOwnModel()
     try await testWhistleLoadSerializedWithTranscribeAndStreamCalls()
+    try await testWhistleUnloadDuringInFlightLoadWaitsBeforeNextLoad()
     try await testWhistleFailedVariantLoadRetriesCleanly()
     try await testWhistleVariantSwitchDeferredMidLiveInsertion()
     print("✔ Whistle variant switching, serialization, retry, and live deferral verified")
     try await testWhistleARBOIndonesianVariant()
+    try await testWhistleDirectLanguageValidation()
+    try await testWhistleARBOLivePreviewInsertionAndBatchPaste()
     try await testWhistleARBOOfflineAndRetryDownload()
     print("✔ Whistle ARBO Indonesian variant metadata, keywords, offline, and retry verified")
 }
@@ -1304,6 +1307,183 @@ private func testWhistleARBOIndonesianVariant() async throws {
     assert(runtime.lastStreamKeywords == ["Kanso", "Bandung"])
 }
 
+private func testWhistleUnloadDuringInFlightLoadWaitsBeforeNextLoad() async throws {
+    let variantA = makeTestVariant(id: "unload-a")
+    let variantB = makeTestVariant(id: "unload-b")
+    let firstLoadGate = SignalGate()
+    let firstLoadUnloaded = LockedBox(false)
+    let secondLoadStarted = LockedBox(false)
+    let overlap = LockedBox(false)
+    let activeLoads = LockedBox(0)
+
+    final class UnloadTrackingRuntime: WhistleRuntime, @unchecked Sendable {
+        let onUnload: @Sendable () -> Void
+        init(onUnload: @escaping @Sendable () -> Void) { self.onUnload = onUnload }
+        func transcribe(audioSamples: [Float], language: String?, keywords: [String]) async throws -> WhistleTranscriptionOutput {
+            WhistleTranscriptionOutput(text: "ok")
+        }
+        func makeStreamSession(language: String?, keywords: [String]) async throws -> any LiveStreamSession {
+            MockWhistleStreamSession(steps: [], finalStep: .empty)
+        }
+        func unloadModels() async {
+            onUnload()
+        }
+    }
+
+    let actor = WhistleTranscriptionActor { config in
+        let active = activeLoads.withLock { count -> Int in
+            count += 1
+            return count
+        }
+        if active > 1 { overlap.withLock { $0 = true } }
+        defer { activeLoads.withLock { $0 -= 1 } }
+
+        if config.variant.id == variantA.id {
+            await firstLoadGate.enterAndWait()
+            return UnloadTrackingRuntime {
+                firstLoadUnloaded.withLock { $0 = true }
+            }
+        }
+        secondLoadStarted.withLock { $0 = true }
+        return UnloadTrackingRuntime {}
+    }
+
+    let tLoadA = Task { try await actor.initialize(config: WhistleConfig(variant: variantA)) }
+    await firstLoadGate.waitUntilEntered()
+
+    let unloadReturned = LockedBox(false)
+    let tUnload = Task {
+        await actor.unload()
+        unloadReturned.withLock { $0 = true }
+    }
+    try await Task.sleep(nanoseconds: 25_000_000)
+    assert(!unloadReturned.value, "unload() must wait for in-flight load to finish before returning")
+
+    let tLoadB = Task { try await actor.initialize(config: WhistleConfig(variant: variantB)) }
+    try await Task.sleep(nanoseconds: 25_000_000)
+    assert(!secondLoadStarted.value, "Subsequent load must wait until cancelled load finishes")
+
+    firstLoadGate.release()
+    _ = try? await tLoadA.value
+    await tUnload.value
+    try await tLoadB.value
+
+    assert(unloadReturned.value, "unload() must complete after in-flight load finishes")
+    assert(firstLoadUnloaded.value, "Cancelled in-flight load must unload its newly returned runtime")
+    assert(secondLoadStarted.value, "Subsequent load must proceed after unload finishes")
+    assert(!overlap.value, "Model loads must never overlap when unload() interrupts an in-flight load")
+}
+
+private func testWhistleDirectLanguageValidation() async throws {
+    let runtime = MockWhistleRuntime(text: "ok")
+    runtime.streamSteps = [LiveStreamStep(committedDelta: "hi", pendingText: "", language: nil)]
+    runtime.streamFinalStep = .empty
+
+    let actor = WhistleTranscriptionActor { _ in runtime }
+    let arbo = WhistleEngine(config: WhistleConfig(variant: .whistleID, language: "id"), actor: actor)
+
+    // Explicit unsupported language passed directly to transcribe/makeLiveStreamSession degrades to nil.
+    _ = try await arbo.transcribe(samples: [Float](repeating: 0.1, count: 16_000), language: "de")
+    assert(runtime.lastLanguage == nil, "Expected unsupported 'de' on whistle-id to fall back to nil, got \(String(describing: runtime.lastLanguage))")
+
+    _ = try await arbo.makeLiveStreamSession(language: "fr")
+    assert(runtime.lastStreamLanguage == nil, "Expected unsupported 'fr' on whistle-id to fall back to nil, got \(String(describing: runtime.lastStreamLanguage))")
+
+    // Supported explicit language passes through trimmed.
+    _ = try await arbo.transcribe(samples: [Float](repeating: 0.1, count: 16_000), language: " en ")
+    assert(runtime.lastLanguage == "en", "Expected ' en ' to normalize to 'en', got \(String(describing: runtime.lastLanguage))")
+
+    _ = try await arbo.makeLiveStreamSession(language: " id ")
+    assert(runtime.lastStreamLanguage == "id", "Expected ' id ' to normalize to 'id', got \(String(describing: runtime.lastStreamLanguage))")
+}
+
+private func testWhistleARBOLivePreviewInsertionAndBatchPaste() async throws {
+    let runtime = MockWhistleRuntime(text: "batch halo indonesia")
+    runtime.streamSteps = [LiveStreamStep(committedDelta: "live halo", pendingText: "indonesia", language: "id")]
+    runtime.streamFinalStep = LiveStreamStep(committedDelta: " indonesia", pendingText: "", language: "id")
+    let actor = WhistleTranscriptionActor { config in
+        assert(config.variant == .whistleID)
+        return runtime
+    }
+    let engine = WhistleEngine(config: WhistleConfig(variant: .whistleID, language: "id"), actor: actor)
+
+    // Mode 1: Live Preview (HUD preview updates, final batch text is pasted on release).
+    do {
+        let recorder = VariantSwitchMockRecorder()
+        let pasteboard = NSPasteboard.withUniqueName()
+        let injector = TextInjector(restoreDelayMs: 50, pasteboard: pasteboard, frontmostPIDProvider: { 4242 })
+        let historyURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kanso-whistle-arbo-preview-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: historyURL) }
+        let history = HistoryStore(fileURL: historyURL)
+        let coordinator = await MainActor.run {
+            let c = DictationCoordinator(recorder: recorder, injector: injector, historyStore: history, activeEngine: engine)
+            c.liveInsertionEnabled = false
+            return c
+        }
+
+        await MainActor.run { coordinator.startDictation() }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        recorder.emitChunk([Float](repeating: 0.2, count: 16_000))
+        for _ in 0..<100 {
+            let preview = await MainActor.run { coordinator.liveCommittedText }
+            if preview.contains("live halo") { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let preview = await MainActor.run { coordinator.liveCommittedText }
+        let pending = await MainActor.run { coordinator.livePendingText }
+        assert(preview.contains("live halo"), "Expected live preview for whistle-id, got '\(preview)'")
+        assert(pending == "indonesia", "Expected pending tail 'indonesia', got '\(pending)'")
+
+        await MainActor.run { coordinator.stopDictation() }
+        for _ in 0..<100 {
+            if await MainActor.run(body: { coordinator.state == .idle }) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let records = await MainActor.run { history.records }
+        assert(records.count == 1)
+        assert(records.first?.text == "Batch halo indonesia", "Expected batch paste text in preview mode, got '\(records.first?.text ?? "")'")
+        assert(records.first?.engineIdentifier == "whistle.cactus.whistle-id")
+    }
+
+    // Mode 2: Live Insertion (committed delta inserted live, batch paste skipped).
+    runtime.streamSteps = [LiveStreamStep(committedDelta: "live halo", pendingText: "indonesia", language: "id")]
+    let batchCountBeforeInsert = runtime.transcribeCount
+    do {
+        let recorder = VariantSwitchMockRecorder()
+        let pasteboard = NSPasteboard.withUniqueName()
+        let injector = TextInjector(restoreDelayMs: 50, pasteboard: pasteboard, frontmostPIDProvider: { 4242 })
+        let historyURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kanso-whistle-arbo-insert-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: historyURL) }
+        let history = HistoryStore(fileURL: historyURL)
+        let coordinator = await MainActor.run {
+            let c = DictationCoordinator(recorder: recorder, injector: injector, historyStore: history, activeEngine: engine)
+            c.liveInsertionEnabled = true
+            return c
+        }
+
+        await MainActor.run { coordinator.startDictation() }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        recorder.emitChunk([Float](repeating: 0.2, count: 16_000))
+        for _ in 0..<100 {
+            let inserted = await MainActor.run { coordinator.liveInsertedText }
+            if inserted.contains("live halo") { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        await MainActor.run { coordinator.stopDictation() }
+        for _ in 0..<100 {
+            if await MainActor.run(body: { coordinator.state == .idle }) { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        let records = await MainActor.run { history.records }
+        assert(records.count == 1)
+        assert(records.first?.text == "live halo indonesia", "Expected live inserted text, got '\(records.first?.text ?? "")'")
+        assert(records.first?.engineIdentifier == "whistle.cactus.whistle-id")
+        assert(runtime.transcribeCount == batchCountBeforeInsert, "Batch path must not run on top of live insertion")
+    }
+}
+
 private func testWhistleARBOOfflineAndRetryDownload() async throws {
     // FIPS 180-4 SHA-256 of "abc" — independent known-good digest.
     let payload = Data("abc".utf8)
@@ -1326,16 +1506,10 @@ private func testWhistleARBOOfflineAndRetryDownload() async throws {
     assert(WhistleModelDownloader.modelStatus(config: config) == .missing)
 
     // Failed download produces clear error and leaves model missing so retry works.
-    final class FetchCounter: @unchecked Sendable {
-        private let lock = NSLock()
-        private var _value = 0
-        func increment() { lock.withLock { _value += 1 } }
-        var value: Int { lock.withLock { _value } }
-    }
-    let fetchCount = FetchCounter()
+    let fetchCount = LockedBox<Int>(0)
     do {
         _ = try await WhistleModelDownloader.ensureModelDownloaded(config: config) { _ in
-            fetchCount.increment()
+            fetchCount.withLock { $0 += 1 }
             throw URLError(.notConnectedToInternet)
         }
         assertionFailure("Expected downloadFailed error")
@@ -1347,7 +1521,7 @@ private func testWhistleARBOOfflineAndRetryDownload() async throws {
 
     // Retry succeeds and verifies checksum.
     let downloadedURL = try await WhistleModelDownloader.ensureModelDownloaded(config: config) { _ in
-        fetchCount.increment()
+        fetchCount.withLock { $0 += 1 }
         return payload
     }
     assert(fetchCount.value == 2)
@@ -1356,7 +1530,7 @@ private func testWhistleARBOOfflineAndRetryDownload() async throws {
 
     // Subsequent calls work completely offline (fetcher is never invoked).
     let cachedURL = try await WhistleModelDownloader.ensureModelDownloaded(config: config) { _ in
-        fetchCount.increment()
+        fetchCount.withLock { $0 += 1 }
         throw URLError(.notConnectedToInternet)
     }
     assert(cachedURL == downloadedURL)
@@ -1366,7 +1540,7 @@ private func testWhistleARBOOfflineAndRetryDownload() async throws {
     try Data("corrupted".utf8).write(to: downloadedURL)
     assert(WhistleModelDownloader.modelStatus(config: config) == .invalid)
     _ = try await WhistleModelDownloader.ensureModelDownloaded(config: config) { _ in
-        fetchCount.increment()
+        fetchCount.withLock { $0 += 1 }
         return payload
     }
     assert(fetchCount.value == 3)

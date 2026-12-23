@@ -17,7 +17,7 @@ Checks whether Swift actor reentrancy allows `runtime.unloadModels()` to execute
 
 ## Coverage record
 
-- **Sync commit:** `#83`
+- **Sync commit:** `645c545`
 - **Covered file and functions:**
   - `Sources/KansoCore/Engines/WhistleEngine.swift`:
     - `WhistleTranscriptionActor.initialize(config:)`
@@ -46,5 +46,5 @@ Read every result with the `/statechart` skill, passing:
 
 ## Bounds and what is left out
 
-- Models 1 ready runtime, up to 2 stream sessions, 1 in-flight `processStreamChunk`, and 1 `unload`.
-- Does not model `initialize(config:)` download/coalescing or `transcribe(...)` reentrancy against `unload()`.
+- Models 2 variants (1, 2), 1 ready runtime, up to 2 stream sessions (IDs 1, 2), 1 in-flight native call (`transcribe` / `processStreamChunk` / `stopStreamSession`), and 1 `unload` or variant reload in flight.
+- Does not model `initialize(config:)` download/coalescing or `unload()` interrupting an in-flight `.initializing` load (covered by `testWhistleUnloadDuringInFlightLoadWaitsBeforeNextLoad()`).

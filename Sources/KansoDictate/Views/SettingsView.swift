@@ -82,15 +82,18 @@ public final class SettingsViewModel: ObservableObject {
 
     @Published public var whistleModelStatusText: String = "Checking model…"
     @Published public var whistleModelStatus: WhistleModelDownloader.ModelStatus?
-    @Published public var whistleIsDownloading: Bool = false
-    private var whistleDownloadingVariantID: String?
+    @Published private(set) var whistleDownloadingVariantID: String?
 
     public var selectedWhistleVariant: WhistleModelVariant {
         WhistleModelVariant.variant(forID: whistleModelVariant)
     }
 
+    public var isDownloadingSelectedWhistleVariant: Bool {
+        whistleDownloadingVariantID == selectedWhistleVariant.id
+    }
+
     public var whistleDownloadButtonTitle: String {
-        if whistleIsDownloading { return "Downloading…" }
+        if isDownloadingSelectedWhistleVariant { return "Downloading…" }
         return whistleModelStatus == .ready ? "Model Downloaded" : "Download Model Now"
     }
 
@@ -155,11 +158,9 @@ public final class SettingsViewModel: ObservableObject {
         guard whistleDownloadingVariantID == nil else { return }
         let variant = selectedWhistleVariant
         whistleDownloadingVariantID = variant.id
-        whistleIsDownloading = true
         whistleModelStatusText = "Downloading \(variant.displayName) (\(variant.approximateSize))…"
         defer {
             whistleDownloadingVariantID = nil
-            whistleIsDownloading = false
         }
         do {
             _ = try await WhistleModelDownloader.ensureModelDownloaded(config: WhistleConfig(variant: variant))
@@ -462,7 +463,7 @@ public struct SettingsView: View {
                         Button(viewModel.whistleDownloadButtonTitle) {
                             Task { await viewModel.downloadWhistleModel() }
                         }
-                        .disabled(viewModel.whistleIsDownloading || viewModel.whistleModelStatus == .ready)
+                        .disabled(viewModel.isDownloadingSelectedWhistleVariant || viewModel.whistleModelStatus == .ready)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
