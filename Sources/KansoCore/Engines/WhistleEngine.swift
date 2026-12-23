@@ -89,6 +89,28 @@ public struct WhistleModelVariant: Sendable, Equatable, Identifiable {
         approximateSize: "16.9 MB",
         supportedLanguages: ["en", "de", "fr", "es", "it", "nl", "pl"]
     )
+
+    /// ARBO Indonesian Whistle variant (29.35 MB, Indonesian + English).
+    /// Temporary pin until the benchmark ticket selects the final checkpoint.
+    public static let whistleID = WhistleModelVariant(
+        id: "whistle-id",
+        displayName: "Whistle Indonesian (ARBO)",
+        downloadURL: URL(
+            string: "https://huggingface.co/arbo-team/arbo-asr-id/resolve/9a16f5191f1bcbb44bccbd46dfb08fb392a612ee/whistle-id-v7-soup50.cact"
+        )!,
+        sha256: "e8fdecde0e743b9867989fb1aa81b7d6e31985dcca95991f6927535ea670b009",
+        relativePath: "whistle-id/whistle-id-v7-soup50.cact",
+        approximateSize: "29.35 MB",
+        supportedLanguages: ["id", "en"]
+    )
+
+    public static let allCases: [WhistleModelVariant] = [.whistle, .whistleID]
+
+    /// Resolves a persisted variant ID, falling back to `.whistle` for nil or unknown IDs.
+    public static func variant(forID id: String?) -> WhistleModelVariant {
+        guard let id else { return .whistle }
+        return allCases.first(where: { $0.id == id }) ?? .whistle
+    }
 }
 
 /// Configuration for the local Whistle (Cactus Compute) speech model.
