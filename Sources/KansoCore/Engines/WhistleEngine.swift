@@ -46,6 +46,13 @@ public struct WhistleModelVariant: Sendable, Equatable, Identifiable {
         (relativePath as NSString).lastPathComponent
     }
 
+    /// Stable engine identifier used by `DictationCoordinator` and `HistoryStore`.
+    /// The default original Whistle variant preserves `"whistle.cactus"` so
+    /// existing history records remain consistent.
+    public var engineIdentifier: String {
+        id == Self.whistle.id ? "whistle.cactus" : "whistle.cactus.\(id)"
+    }
+
     public func isSupportedLanguage(_ code: String) -> Bool {
         supportedLanguages.contains(code)
     }
@@ -303,8 +310,8 @@ public actor WhistleTranscriptionActor {
 
     private enum LoadingState {
         case uninitialized
-        case initializing(id: UUID, task: Task<Void, Error>)
-        case ready(any WhistleRuntime)
+        case initializing(id: UUID, variant: WhistleModelVariant, task: Task<Void, Error>)
+        case ready(variant: WhistleModelVariant, runtime: any WhistleRuntime)
     }
 
     private var state: LoadingState = .uninitialized
@@ -330,61 +337,135 @@ public actor WhistleTranscriptionActor {
         return false
     }
 
+    public var loadedVariant: WhistleModelVariant? {
+        if case .ready(let variant, _) = state { return variant }
+        return nil
+    }
+
     public func initialize(config: WhistleConfig) async throws {
-        switch state {
-        case .ready:
-            return
-        case .initializing(_, let task):
-            try await task.value
-        case .uninitialized:
-            let loadID = UUID()
-            let loader = runtimeLoader
-            let task = Task<Void, Error> {
-                do {
-                    let runtime = try await loader(config)
-                    guard case .initializing(let currentID, _) = self.state, currentID == loadID else {
-                        await runtime.unloadModels()
-                        throw CancellationError()
-                    }
-                    self.state = .ready(runtime)
-                } catch {
-                    if case .initializing(let currentID, _) = self.state, currentID == loadID {
-                        self.state = .uninitialized
-                    }
-                    throw error
+        while true {
+            switch state {
+            case .ready(let loadedVariant, _):
+                if loadedVariant == config.variant {
+                    return
                 }
+                let task = beginLoad(config: config, replacing: previousRuntime())
+                try await task.value
+                return
+            case .initializing(_, let loadingVariant, let task):
+                if loadingVariant == config.variant {
+                    try await task.value
+                    return
+                }
+                _ = try? await task.value
+                continue
+            case .uninitialized:
+                let task = beginLoad(config: config, replacing: nil)
+                try await task.value
+                return
             }
-            state = .initializing(id: loadID, task: task)
-            try await task.value
         }
+    }
+
+    private func previousRuntime() -> (any WhistleRuntime)? {
+        if case .ready(_, let runtime) = state { return runtime }
+        return nil
+    }
+
+    /// Synchronously transitions `state` to `.initializing` and detaches any
+    /// active stream before awaiting active native calls, so no new native call
+    /// can overlap with `unloadModels()` or `loader(config)`.
+    private func beginLoad(
+        config: WhistleConfig,
+        replacing previousRuntime: (any WhistleRuntime)?
+    ) -> Task<Void, Error> {
+        let loadID = UUID()
+        let loader = runtimeLoader
+        let variant = config.variant
+        pendingStreamCreationID = nil
+        let streamToStop = activeStreamSession
+        activeStreamSession = nil
+        activeStreamID = nil
+
+        let task = Task<Void, Error> {
+            do {
+                await self.waitForActiveProcesses()
+                guard case .initializing(let currentID, _, _) = self.state, currentID == loadID else {
+                    throw CancellationError()
+                }
+                if let streamToStop {
+                    _ = try? await streamToStop.stop()
+                }
+                if let previousRuntime {
+                    await previousRuntime.unloadModels()
+                }
+                guard case .initializing(let currentID, _, _) = self.state, currentID == loadID else {
+                    throw CancellationError()
+                }
+                let runtime = try await loader(config)
+                guard case .initializing(let currentID, _, _) = self.state, currentID == loadID else {
+                    await runtime.unloadModels()
+                    throw CancellationError()
+                }
+                self.state = .ready(variant: variant, runtime: runtime)
+            } catch {
+                if case .initializing(let currentID, _, _) = self.state, currentID == loadID {
+                    self.state = .uninitialized
+                }
+                throw error
+            }
+        }
+        state = .initializing(id: loadID, variant: variant, task: task)
+        return task
     }
 
     private func resolvedRuntime() async throws -> any WhistleRuntime {
         switch state {
         case .uninitialized:
             throw WhistleTranscriberError.notInitialized
-        case .initializing(_, let task):
+        case .initializing(_, _, let task):
             try await task.value
-            guard case .ready(let loadedRuntime) = state else {
+            guard case .ready(_, let loadedRuntime) = state else {
                 throw WhistleTranscriberError.notInitialized
             }
             return loadedRuntime
-        case .ready(let loadedRuntime):
+        case .ready(_, let loadedRuntime):
             return loadedRuntime
+        }
+    }
+
+    /// Ensures the loaded runtime matches `config.variant` before returning.
+    /// Callers must call `beginProcessCall()` synchronously after this returns
+    /// (with no intervening `await`) so another variant switch cannot swap the
+    /// runtime underneath them.
+    private func ensureRuntime(for config: WhistleConfig) async throws -> any WhistleRuntime {
+        while true {
+            if case .ready(let loadedVariant, let runtime) = state, loadedVariant == config.variant {
+                return runtime
+            }
+            try await initialize(config: config)
         }
     }
 
     public func transcribe(
         audioSamples: [Float],
         language: String?,
-        keywords: [String]
+        keywords: [String],
+        config: WhistleConfig? = nil
     ) async throws -> WhistleTranscriptionOutput {
-        let runtime = try await resolvedRuntime()
+        let runtime: any WhistleRuntime
+        if let config {
+            runtime = try await ensureRuntime(for: config)
+        } else {
+            runtime = try await resolvedRuntime()
+        }
 
         guard !audioSamples.isEmpty else {
             throw STTError.emptyAudioData
         }
 
+        beginProcessCall()
+        defer { endProcessCall() }
         return try await runtime.transcribe(
             audioSamples: audioSamples,
             language: language,
@@ -397,14 +478,22 @@ public actor WhistleTranscriptionActor {
     /// handles fail the id check in `processStreamChunk`/`stopStreamSession`).
     public func makeStreamSession(
         language: String?,
-        keywords: [String]
+        keywords: [String],
+        config: WhistleConfig? = nil
     ) async throws -> any LiveStreamSession {
-        let runtime = try await resolvedRuntime()
-        // Creation token: a concurrent make/unload supersedes this call at
-        // either await point, and the loser stops its session and throws
-        // instead of orphaning the winner's handle.
+        let runtime: any WhistleRuntime
+        if let config {
+            runtime = try await ensureRuntime(for: config)
+        } else {
+            runtime = try await resolvedRuntime()
+        }
+        // Creation token: a concurrent make/unload/variant-switch supersedes
+        // this call at either await point, and the loser stops its session and
+        // throws instead of orphaning the winner's handle.
         let creationID = UUID()
         pendingStreamCreationID = creationID
+        beginProcessCall()
+        defer { endProcessCall() }
         if let existing = activeStreamSession {
             activeStreamSession = nil
             activeStreamID = nil
@@ -463,6 +552,8 @@ public actor WhistleTranscriptionActor {
         }
         activeStreamSession = nil
         activeStreamID = nil
+        beginProcessCall()
+        defer { endProcessCall() }
         return try await session.stop()
     }
 
@@ -470,10 +561,11 @@ public actor WhistleTranscriptionActor {
         switch state {
         case .uninitialized:
             return
-        case .initializing(_, let task):
+        case .initializing(_, _, let task):
             state = .uninitialized
+            pendingStreamCreationID = nil
             task.cancel()
-        case .ready(let runtime):
+        case .ready(_, let runtime):
             state = .uninitialized
             pendingStreamCreationID = nil
             let streamToStop = activeStreamSession
@@ -504,16 +596,14 @@ private struct WhistleActorStreamSession: LiveStreamSession, Sendable {
 }
 
 extension WhistleEngine: LiveStreamingEngine {
-    /// Begins a live streaming session; initializes the model first if needed
-    /// (including the one-time download) and routes every native stream call
-    /// through the shared actor via the returned handle.
+    /// Begins a live streaming session; initializes or reloads the variant
+    /// atomically through the shared actor and routes every native stream call
+    /// through the actor via the returned handle.
     public func makeLiveStreamSession(language: String?) async throws -> any LiveStreamSession {
-        if await !actor.isReady {
-            try await actor.initialize(config: config)
-        }
-        return try await actor.makeStreamSession(
+        try await actor.makeStreamSession(
             language: language ?? config.language,
-            keywords: config.keywords
+            keywords: config.keywords,
+            config: config
         )
     }
 }
@@ -522,7 +612,9 @@ extension WhistleEngine: LiveStreamingEngine {
 /// (Cactus Compute) on its bundled C++ engine. CPU-only; no network use
 /// except the one-time model download.
 public final class WhistleEngine: SpeechToTextEngine, Sendable {
-    public let identifier: String = "whistle.cactus"
+    public var identifier: String {
+        config.variant.engineIdentifier
+    }
     public var displayName: String {
         "Local \(config.variant.displayName) (\(config.variant.approximateSize))"
     }
@@ -576,15 +668,12 @@ public final class WhistleEngine: SpeechToTextEngine, Sendable {
             throw STTError.emptyAudioData
         }
 
-        if await !actor.isReady {
-            try await actor.initialize(config: config)
-        }
-
         let start = Date()
         let output = try await actor.transcribe(
             audioSamples: samples,
             language: language ?? config.language,
-            keywords: config.keywords
+            keywords: config.keywords,
+            config: config
         )
         let elapsed = Date().timeIntervalSince(start)
 
