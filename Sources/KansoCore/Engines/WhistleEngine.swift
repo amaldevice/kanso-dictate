@@ -29,35 +29,112 @@ public enum WhistleTranscriberError: LocalizedError, Sendable, Equatable {
     }
 }
 
+/// Describes a pinned Whistle model weights file and its capabilities.
+public struct WhistleModelVariant: Sendable, Equatable, Identifiable {
+    public let id: String
+    public let displayName: String
+    public let downloadURL: URL
+    public let sha256: String
+    /// Path relative to `<downloadBase>` (e.g. `"whistle/whistle.cact"`).
+    public let relativePath: String
+    public let approximateSize: String
+    public let supportedLanguages: [String]
+
+    /// Filename component (e.g. `"whistle.cact"`), used when an explicit
+    /// `modelFolder` is supplied.
+    public var filename: String {
+        (relativePath as NSString).lastPathComponent
+    }
+
+    /// Stable engine identifier used by `DictationCoordinator` and `HistoryStore`.
+    /// The default original Whistle variant preserves `"whistle.cactus"` so
+    /// existing history records remain consistent.
+    public var engineIdentifier: String {
+        id == Self.whistle.id ? "whistle.cactus" : "whistle.cactus.\(id)"
+    }
+
+    public func isSupportedLanguage(_ code: String) -> Bool {
+        supportedLanguages.contains(code)
+    }
+
+    func resolvedLanguage(_ code: String?) -> String? {
+        let trimmed = code?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.flatMap { isSupportedLanguage($0) ? $0 : nil }
+    }
+
+    public init(
+        id: String,
+        displayName: String,
+        downloadURL: URL,
+        sha256: String,
+        relativePath: String,
+        approximateSize: String,
+        supportedLanguages: [String]
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.downloadURL = downloadURL
+        self.sha256 = sha256
+        self.relativePath = relativePath
+        self.approximateSize = approximateSize
+        self.supportedLanguages = supportedLanguages
+    }
+
+    /// Original Whistle model (Cactus Compute, 16.9 MB, 7 languages).
+    /// The `.cact` format is tied to the engine version, so this must move
+    /// together with the CCactus XCFramework produced by `scripts/fetch-cactus.sh`.
+    public static let whistle = WhistleModelVariant(
+        id: "whistle",
+        displayName: "Whistle",
+        downloadURL: URL(
+            string: "https://huggingface.co/Cactus-Compute/whistle/resolve/88cb00eeb8928ddbcd410b491584f938ba030b07/whistle.cact"
+        )!,
+        sha256: "b6e02f048568ac5d01a2042556c658061e699acbc0aa2a1439f52f3d461dffeb",
+        relativePath: "whistle/whistle.cact",
+        approximateSize: "16.9 MB",
+        supportedLanguages: ["en", "de", "fr", "es", "it", "nl", "pl"]
+    )
+
+    /// ARBO Indonesian Whistle variant (29.35 MB, Indonesian + English).
+    /// Temporary pin until the benchmark ticket selects the final checkpoint.
+    public static let whistleID = WhistleModelVariant(
+        id: "whistle-id",
+        displayName: "Whistle Indonesian (ARBO)",
+        downloadURL: URL(
+            string: "https://huggingface.co/arbo-team/arbo-asr-id/resolve/9a16f5191f1bcbb44bccbd46dfb08fb392a612ee/whistle-id-v7-soup50.cact"
+        )!,
+        sha256: "e8fdecde0e743b9867989fb1aa81b7d6e31985dcca95991f6927535ea670b009",
+        relativePath: "whistle-id/whistle-id-v7-soup50.cact",
+        approximateSize: "29.35 MB",
+        supportedLanguages: ["id", "en"]
+    )
+
+    public static let allCases: [WhistleModelVariant] = [.whistle, .whistleID]
+
+    /// Resolves a persisted variant ID, falling back to `.whistle` for nil or unknown IDs.
+    public static func variant(forID id: String?) -> WhistleModelVariant {
+        guard let id else { return .whistle }
+        return allCases.first(where: { $0.id == id }) ?? .whistle
+    }
+}
+
 /// Configuration for the local Whistle (Cactus Compute) speech model.
 ///
-/// Whistle is a 16.9 MB on-device ASR model running on a self-contained C++
-/// engine (pinned Cactus release 4.2.2, coupled to the weights below). It
-/// supports exactly seven languages: en, de, fr, es, it, nl, pl.
+/// Whistle runs on a self-contained C++ engine (pinned Cactus release 4.2.2).
+/// Model metadata, checksum, download URL, and supported languages come from
+/// the selected `WhistleModelVariant`.
 public struct WhistleConfig: Sendable, Equatable {
-    /// Languages Whistle can transcribe. Anything else (e.g. "id", "ja") is
-    /// unsupported by the model itself and must not be offered for this engine.
-    public static let supportedLanguages: [String] = ["en", "de", "fr", "es", "it", "nl", "pl"]
+    /// Selected Whistle model variant (defaults to original Whistle).
+    public var variant: WhistleModelVariant
 
-    /// SHA-256 of the pinned `whistle.cact` weights file. The `.cact` format is
-    /// tied to the engine version, so this must move together with the
-    /// CCactus XCFramework produced by `scripts/fetch-cactus.sh`.
-    public static let pinnedModelSHA256 = "b6e02f048568ac5d01a2042556c658061e699acbc0aa2a1439f52f3d461dffeb"
-
-    /// Download location of the pinned weights file, pinned to the exact
-    /// upstream commit whose SHA-256 matches `pinnedModelSHA256`.
-    public static let modelDownloadURL = URL(
-        string: "https://huggingface.co/Cactus-Compute/whistle/resolve/88cb00eeb8928ddbcd410b491584f938ba030b07/whistle.cact"
-    )!
-
-    /// Explicit local directory containing a `whistle.cact` file, if pre-placed.
+    /// Explicit local directory containing the variant's weights file, if pre-placed.
     public var modelFolder: URL?
 
     /// Base directory for the downloaded model. Default matches the shared
     /// local models directory used by WhisperKit.
     public var downloadBase: URL
 
-    /// Forced language code (one of `supportedLanguages`), or nil to auto-detect.
+    /// Forced language code (one of `variant.supportedLanguages`), or nil to auto-detect.
     public var language: String?
 
     /// Vocabulary biasing terms forwarded to the decoder as keywords.
@@ -68,33 +145,32 @@ public struct WhistleConfig: Sendable, Equatable {
     }
 
     public init(
+        variant: WhistleModelVariant = .whistle,
         modelFolder: URL? = nil,
         downloadBase: URL = WhisperKitConfig.defaultDownloadBase,
         language: String? = nil,
         keywords: [String] = []
     ) {
+        self.variant = variant
         self.modelFolder = modelFolder.map(WhisperKitConfig.normalizePathURL)
         self.downloadBase = WhisperKitConfig.normalizePathURL(downloadBase)
-        let trimmedLanguage = language?.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Unsupported codes (e.g. "id") degrade to auto-detect rather than
-        // being forwarded to a model that cannot honour them.
-        self.language = trimmedLanguage.flatMap { Self.isSupportedLanguage($0) ? $0 : nil }
+        // Unsupported codes (e.g. "id" on default Whistle) degrade to auto-detect
+        // rather than being forwarded to a model that cannot honour them.
+        self.language = variant.resolvedLanguage(language)
         self.keywords = Self.normalizedKeywords(keywords)
     }
 
     /// Resolved path of the weights file: explicit folder wins, otherwise
-    /// `<downloadBase>/whistle/whistle.cact`.
+    /// `<downloadBase>/<variant.relativePath>`.
     public var effectiveModelURL: URL {
         if let modelFolder {
-            return modelFolder.appendingPathComponent("whistle.cact")
+            return modelFolder.appendingPathComponent(variant.filename)
         }
-        return downloadBase
-            .appendingPathComponent("whistle", isDirectory: true)
-            .appendingPathComponent("whistle.cact")
+        return downloadBase.appendingPathComponent(variant.relativePath)
     }
 
-    public static func isSupportedLanguage(_ code: String) -> Bool {
-        supportedLanguages.contains(code)
+    public func isSupportedLanguage(_ code: String) -> Bool {
+        variant.isSupportedLanguage(code)
     }
 
     /// Parses a newline-separated keyword list (as stored in preferences)
@@ -260,8 +336,9 @@ public actor WhistleTranscriptionActor {
 
     private enum LoadingState {
         case uninitialized
-        case initializing(id: UUID, task: Task<Void, Error>)
-        case ready(any WhistleRuntime)
+        case initializing(id: UUID, variant: WhistleModelVariant, task: Task<Void, Error>)
+        case unloading(id: UUID, task: Task<Void, Never>)
+        case ready(variant: WhistleModelVariant, runtime: any WhistleRuntime)
     }
 
     private var state: LoadingState = .uninitialized
@@ -287,61 +364,143 @@ public actor WhistleTranscriptionActor {
         return false
     }
 
+    public var loadedVariant: WhistleModelVariant? {
+        if case .ready(let variant, _) = state { return variant }
+        return nil
+    }
+
     public func initialize(config: WhistleConfig) async throws {
-        switch state {
-        case .ready:
-            return
-        case .initializing(_, let task):
-            try await task.value
-        case .uninitialized:
-            let loadID = UUID()
-            let loader = runtimeLoader
-            let task = Task<Void, Error> {
-                do {
-                    let runtime = try await loader(config)
-                    guard case .initializing(let currentID, _) = self.state, currentID == loadID else {
-                        await runtime.unloadModels()
-                        throw CancellationError()
-                    }
-                    self.state = .ready(runtime)
-                } catch {
-                    if case .initializing(let currentID, _) = self.state, currentID == loadID {
-                        self.state = .uninitialized
-                    }
-                    throw error
+        while true {
+            switch state {
+            case .ready(let loadedVariant, _):
+                if loadedVariant == config.variant {
+                    return
                 }
+                let task = beginLoad(config: config, replacing: previousRuntime())
+                try await task.value
+                return
+            case .initializing(_, let loadingVariant, let task):
+                if loadingVariant == config.variant {
+                    try await task.value
+                    return
+                }
+                _ = try? await task.value
+                continue
+            case .unloading(_, let drainTask):
+                await drainTask.value
+                continue
+            case .uninitialized:
+                let task = beginLoad(config: config, replacing: nil)
+                try await task.value
+                return
             }
-            state = .initializing(id: loadID, task: task)
-            try await task.value
         }
+    }
+
+    private func previousRuntime() -> (any WhistleRuntime)? {
+        if case .ready(_, let runtime) = state { return runtime }
+        return nil
+    }
+
+    /// Synchronously transitions `state` to `.initializing` and detaches any
+    /// active stream before awaiting active native calls, so no new native call
+    /// can overlap with `unloadModels()` or `loader(config)`.
+    private func beginLoad(
+        config: WhistleConfig,
+        replacing previousRuntime: (any WhistleRuntime)?
+    ) -> Task<Void, Error> {
+        let loadID = UUID()
+        let loader = runtimeLoader
+        let variant = config.variant
+        pendingStreamCreationID = nil
+        let streamToStop = activeStreamSession
+        activeStreamSession = nil
+        activeStreamID = nil
+
+        let task = Task<Void, Error> {
+            do {
+                await self.waitForActiveProcesses()
+                guard case .initializing(let currentID, _, _) = self.state, currentID == loadID else {
+                    throw CancellationError()
+                }
+                if let streamToStop {
+                    _ = try? await streamToStop.stop()
+                }
+                if let previousRuntime {
+                    await previousRuntime.unloadModels()
+                }
+                guard case .initializing(let currentID, _, _) = self.state, currentID == loadID else {
+                    throw CancellationError()
+                }
+                let runtime = try await loader(config)
+                guard case .initializing(let currentID, _, _) = self.state, currentID == loadID else {
+                    await runtime.unloadModels()
+                    throw CancellationError()
+                }
+                self.state = .ready(variant: variant, runtime: runtime)
+            } catch {
+                if case .initializing(let currentID, _, _) = self.state, currentID == loadID {
+                    self.state = .uninitialized
+                }
+                throw error
+            }
+        }
+        state = .initializing(id: loadID, variant: variant, task: task)
+        return task
     }
 
     private func resolvedRuntime() async throws -> any WhistleRuntime {
         switch state {
         case .uninitialized:
             throw WhistleTranscriberError.notInitialized
-        case .initializing(_, let task):
+        case .initializing(_, _, let task):
             try await task.value
-            guard case .ready(let loadedRuntime) = state else {
+            guard case .ready(_, let loadedRuntime) = state else {
                 throw WhistleTranscriberError.notInitialized
             }
             return loadedRuntime
-        case .ready(let loadedRuntime):
+        case .unloading(_, let drainTask):
+            await drainTask.value
+            throw WhistleTranscriberError.notInitialized
+        case .ready(_, let loadedRuntime):
             return loadedRuntime
         }
+    }
+
+    /// Ensures the loaded runtime matches `config.variant` before returning.
+    /// Callers must call `beginProcessCall()` synchronously after this returns
+    /// (with no intervening `await`) so another variant switch cannot swap the
+    /// runtime underneath them.
+    private func ensureRuntime(for config: WhistleConfig) async throws -> any WhistleRuntime {
+        while true {
+            if case .ready(let loadedVariant, let runtime) = state, loadedVariant == config.variant {
+                return runtime
+            }
+            try await initialize(config: config)
+        }
+    }
+
+    private func runtime(for config: WhistleConfig?) async throws -> any WhistleRuntime {
+        if let config {
+            return try await ensureRuntime(for: config)
+        }
+        return try await resolvedRuntime()
     }
 
     public func transcribe(
         audioSamples: [Float],
         language: String?,
-        keywords: [String]
+        keywords: [String],
+        config: WhistleConfig? = nil
     ) async throws -> WhistleTranscriptionOutput {
-        let runtime = try await resolvedRuntime()
+        let runtime = try await runtime(for: config)
 
         guard !audioSamples.isEmpty else {
             throw STTError.emptyAudioData
         }
 
+        beginProcessCall()
+        defer { endProcessCall() }
         return try await runtime.transcribe(
             audioSamples: audioSamples,
             language: language,
@@ -354,14 +513,17 @@ public actor WhistleTranscriptionActor {
     /// handles fail the id check in `processStreamChunk`/`stopStreamSession`).
     public func makeStreamSession(
         language: String?,
-        keywords: [String]
+        keywords: [String],
+        config: WhistleConfig? = nil
     ) async throws -> any LiveStreamSession {
-        let runtime = try await resolvedRuntime()
-        // Creation token: a concurrent make/unload supersedes this call at
-        // either await point, and the loser stops its session and throws
-        // instead of orphaning the winner's handle.
+        let runtime = try await runtime(for: config)
+        // Creation token: a concurrent make/unload/variant-switch supersedes
+        // this call at either await point, and the loser stops its session and
+        // throws instead of orphaning the winner's handle.
         let creationID = UUID()
         pendingStreamCreationID = creationID
+        beginProcessCall()
+        defer { endProcessCall() }
         if let existing = activeStreamSession {
             activeStreamSession = nil
             activeStreamID = nil
@@ -420,17 +582,34 @@ public actor WhistleTranscriptionActor {
         }
         activeStreamSession = nil
         activeStreamID = nil
+        beginProcessCall()
+        defer { endProcessCall() }
         return try await session.stop()
+    }
+
+    private func finishUnload(id: UUID) {
+        if case .unloading(let currentID, _) = state, currentID == id {
+            state = .uninitialized
+        }
     }
 
     public func unload() async {
         switch state {
         case .uninitialized:
             return
-        case .initializing(_, let task):
-            state = .uninitialized
+        case .initializing(_, _, let task):
+            pendingStreamCreationID = nil
             task.cancel()
-        case .ready(let runtime):
+            let drainID = UUID()
+            let drainTask = Task<Void, Never> {
+                _ = try? await task.value
+                self.finishUnload(id: drainID)
+            }
+            state = .unloading(id: drainID, task: drainTask)
+            await drainTask.value
+        case .unloading(_, let drainTask):
+            await drainTask.value
+        case .ready(_, let runtime):
             state = .uninitialized
             pendingStreamCreationID = nil
             let streamToStop = activeStreamSession
@@ -461,16 +640,14 @@ private struct WhistleActorStreamSession: LiveStreamSession, Sendable {
 }
 
 extension WhistleEngine: LiveStreamingEngine {
-    /// Begins a live streaming session; initializes the model first if needed
-    /// (including the one-time download) and routes every native stream call
-    /// through the shared actor via the returned handle.
+    /// Begins a live streaming session; initializes or reloads the variant
+    /// atomically through the shared actor and routes every native stream call
+    /// through the actor via the returned handle.
     public func makeLiveStreamSession(language: String?) async throws -> any LiveStreamSession {
-        if await !actor.isReady {
-            try await actor.initialize(config: config)
-        }
-        return try await actor.makeStreamSession(
-            language: language ?? config.language,
-            keywords: config.keywords
+        try await actor.makeStreamSession(
+            language: config.variant.resolvedLanguage(language ?? config.language),
+            keywords: config.keywords,
+            config: config
         )
     }
 }
@@ -479,8 +656,12 @@ extension WhistleEngine: LiveStreamingEngine {
 /// (Cactus Compute) on its bundled C++ engine. CPU-only; no network use
 /// except the one-time model download.
 public final class WhistleEngine: SpeechToTextEngine, Sendable {
-    public let identifier: String = "whistle.cactus"
-    public let displayName: String = "Local Whistle (16.9 MB)"
+    public var identifier: String {
+        config.variant.engineIdentifier
+    }
+    public var displayName: String {
+        "Local \(config.variant.displayName) (\(config.variant.approximateSize))"
+    }
     public let isLocal: Bool = true
     public let config: WhistleConfig
     public let actor: WhistleTranscriptionActor
@@ -531,15 +712,12 @@ public final class WhistleEngine: SpeechToTextEngine, Sendable {
             throw STTError.emptyAudioData
         }
 
-        if await !actor.isReady {
-            try await actor.initialize(config: config)
-        }
-
         let start = Date()
         let output = try await actor.transcribe(
             audioSamples: samples,
-            language: language ?? config.language,
-            keywords: config.keywords
+            language: config.variant.resolvedLanguage(language ?? config.language),
+            keywords: config.keywords,
+            config: config
         )
         let elapsed = Date().timeIntervalSince(start)
 
@@ -560,15 +738,16 @@ public enum WhistleModelDownloader {
 
     public static func ensureModelDownloaded(
         config: WhistleConfig,
-        expectedSHA256: String = WhistleConfig.pinnedModelSHA256,
+        expectedSHA256: String? = nil,
         fetcher: Fetcher? = nil
     ) async throws -> URL {
+        let requiredSHA = expectedSHA256 ?? config.variant.sha256
         let targetURL = config.effectiveModelURL
         let fileManager = FileManager.default
 
         if fileManager.fileExists(atPath: targetURL.path) {
             let existing = try Data(contentsOf: targetURL)
-            if sha256Hex(existing) == expectedSHA256 {
+            if sha256Hex(existing) == requiredSHA {
                 return targetURL
             }
             // Corrupt/stale cache: fall through to a fresh verified download.
@@ -580,7 +759,7 @@ public enum WhistleModelDownloader {
         let fetch = fetcher ?? Self.defaultFetcher
         let data: Data
         do {
-            data = try await fetch(WhistleConfig.modelDownloadURL)
+            data = try await fetch(config.variant.downloadURL)
         } catch let error as WhistleTranscriberError {
             throw error
         } catch {
@@ -588,8 +767,8 @@ public enum WhistleModelDownloader {
         }
 
         let actualSHA = sha256Hex(data)
-        guard actualSHA == expectedSHA256 else {
-            throw WhistleTranscriberError.checksumMismatch(expected: expectedSHA256, actual: actualSHA)
+        guard actualSHA == requiredSHA else {
+            throw WhistleTranscriberError.checksumMismatch(expected: requiredSHA, actual: actualSHA)
         }
 
         do {
@@ -600,7 +779,7 @@ public enum WhistleModelDownloader {
             // Write beside the target, then atomically replace, so a crash
             // mid-write can never leave a loadable-looking partial file.
             let tempURL = targetURL.deletingLastPathComponent()
-                .appendingPathComponent(".whistle.cact.tmp-\(UUID().uuidString)")
+                .appendingPathComponent(".\(targetURL.lastPathComponent).tmp-\(UUID().uuidString)")
             try data.write(to: tempURL, options: [.atomic])
             try fileManager.moveItem(at: tempURL, to: targetURL)
         } catch {
@@ -631,12 +810,13 @@ public enum WhistleModelDownloader {
 
     public static func modelStatus(
         config: WhistleConfig,
-        expectedSHA256: String = WhistleConfig.pinnedModelSHA256
+        expectedSHA256: String? = nil
     ) -> ModelStatus {
+        let requiredSHA = expectedSHA256 ?? config.variant.sha256
         let url = config.effectiveModelURL
         guard FileManager.default.fileExists(atPath: url.path) else { return .missing }
         guard let data = try? Data(contentsOf: url) else { return .invalid }
-        return sha256Hex(data) == expectedSHA256 ? .ready : .invalid
+        return sha256Hex(data) == requiredSHA ? .ready : .invalid
     }
 }
 
@@ -704,7 +884,7 @@ private final class CactusWhistleRuntime: WhistleRuntime, @unchecked Sendable {
 
     func unloadModels() async {
         // The C API exposes no model unload; reset engine session state.
-        // The weights stay resident for the process lifetime (16.9 MB).
+        // The weights stay resident for the process lifetime (varies by variant).
         cactus_reset()
     }
 
