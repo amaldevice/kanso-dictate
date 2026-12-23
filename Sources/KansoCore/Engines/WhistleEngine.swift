@@ -29,35 +29,78 @@ public enum WhistleTranscriberError: LocalizedError, Sendable, Equatable {
     }
 }
 
+/// Describes a pinned Whistle model weights file and its capabilities.
+public struct WhistleModelVariant: Sendable, Equatable, Identifiable {
+    public let id: String
+    public let displayName: String
+    public let downloadURL: URL
+    public let sha256: String
+    /// Path relative to `<downloadBase>` (e.g. `"whistle/whistle.cact"`).
+    public let relativePath: String
+    public let approximateSize: String
+    public let supportedLanguages: [String]
+
+    /// Filename component (e.g. `"whistle.cact"`), used when an explicit
+    /// `modelFolder` is supplied.
+    public var filename: String {
+        (relativePath as NSString).lastPathComponent
+    }
+
+    public func isSupportedLanguage(_ code: String) -> Bool {
+        supportedLanguages.contains(code)
+    }
+
+    public init(
+        id: String,
+        displayName: String,
+        downloadURL: URL,
+        sha256: String,
+        relativePath: String,
+        approximateSize: String,
+        supportedLanguages: [String]
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.downloadURL = downloadURL
+        self.sha256 = sha256
+        self.relativePath = relativePath
+        self.approximateSize = approximateSize
+        self.supportedLanguages = supportedLanguages
+    }
+
+    /// Original Whistle model (Cactus Compute, 16.9 MB, 7 languages).
+    /// The `.cact` format is tied to the engine version, so this must move
+    /// together with the CCactus XCFramework produced by `scripts/fetch-cactus.sh`.
+    public static let whistle = WhistleModelVariant(
+        id: "whistle",
+        displayName: "Whistle",
+        downloadURL: URL(
+            string: "https://huggingface.co/Cactus-Compute/whistle/resolve/88cb00eeb8928ddbcd410b491584f938ba030b07/whistle.cact"
+        )!,
+        sha256: "b6e02f048568ac5d01a2042556c658061e699acbc0aa2a1439f52f3d461dffeb",
+        relativePath: "whistle/whistle.cact",
+        approximateSize: "16.9 MB",
+        supportedLanguages: ["en", "de", "fr", "es", "it", "nl", "pl"]
+    )
+}
+
 /// Configuration for the local Whistle (Cactus Compute) speech model.
 ///
-/// Whistle is a 16.9 MB on-device ASR model running on a self-contained C++
-/// engine (pinned Cactus release 4.2.2, coupled to the weights below). It
-/// supports exactly seven languages: en, de, fr, es, it, nl, pl.
+/// Whistle runs on a self-contained C++ engine (pinned Cactus release 4.2.2).
+/// Model metadata, checksum, download URL, and supported languages come from
+/// the selected `WhistleModelVariant`.
 public struct WhistleConfig: Sendable, Equatable {
-    /// Languages Whistle can transcribe. Anything else (e.g. "id", "ja") is
-    /// unsupported by the model itself and must not be offered for this engine.
-    public static let supportedLanguages: [String] = ["en", "de", "fr", "es", "it", "nl", "pl"]
+    /// Selected Whistle model variant (defaults to original Whistle).
+    public var variant: WhistleModelVariant
 
-    /// SHA-256 of the pinned `whistle.cact` weights file. The `.cact` format is
-    /// tied to the engine version, so this must move together with the
-    /// CCactus XCFramework produced by `scripts/fetch-cactus.sh`.
-    public static let pinnedModelSHA256 = "b6e02f048568ac5d01a2042556c658061e699acbc0aa2a1439f52f3d461dffeb"
-
-    /// Download location of the pinned weights file, pinned to the exact
-    /// upstream commit whose SHA-256 matches `pinnedModelSHA256`.
-    public static let modelDownloadURL = URL(
-        string: "https://huggingface.co/Cactus-Compute/whistle/resolve/88cb00eeb8928ddbcd410b491584f938ba030b07/whistle.cact"
-    )!
-
-    /// Explicit local directory containing a `whistle.cact` file, if pre-placed.
+    /// Explicit local directory containing the variant's weights file, if pre-placed.
     public var modelFolder: URL?
 
     /// Base directory for the downloaded model. Default matches the shared
     /// local models directory used by WhisperKit.
     public var downloadBase: URL
 
-    /// Forced language code (one of `supportedLanguages`), or nil to auto-detect.
+    /// Forced language code (one of `variant.supportedLanguages`), or nil to auto-detect.
     public var language: String?
 
     /// Vocabulary biasing terms forwarded to the decoder as keywords.
@@ -68,33 +111,33 @@ public struct WhistleConfig: Sendable, Equatable {
     }
 
     public init(
+        variant: WhistleModelVariant = .whistle,
         modelFolder: URL? = nil,
         downloadBase: URL = WhisperKitConfig.defaultDownloadBase,
         language: String? = nil,
         keywords: [String] = []
     ) {
+        self.variant = variant
         self.modelFolder = modelFolder.map(WhisperKitConfig.normalizePathURL)
         self.downloadBase = WhisperKitConfig.normalizePathURL(downloadBase)
         let trimmedLanguage = language?.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Unsupported codes (e.g. "id") degrade to auto-detect rather than
-        // being forwarded to a model that cannot honour them.
-        self.language = trimmedLanguage.flatMap { Self.isSupportedLanguage($0) ? $0 : nil }
+        // Unsupported codes (e.g. "id" on default Whistle) degrade to auto-detect
+        // rather than being forwarded to a model that cannot honour them.
+        self.language = trimmedLanguage.flatMap { variant.isSupportedLanguage($0) ? $0 : nil }
         self.keywords = Self.normalizedKeywords(keywords)
     }
 
     /// Resolved path of the weights file: explicit folder wins, otherwise
-    /// `<downloadBase>/whistle/whistle.cact`.
+    /// `<downloadBase>/<variant.relativePath>`.
     public var effectiveModelURL: URL {
         if let modelFolder {
-            return modelFolder.appendingPathComponent("whistle.cact")
+            return modelFolder.appendingPathComponent(variant.filename)
         }
-        return downloadBase
-            .appendingPathComponent("whistle", isDirectory: true)
-            .appendingPathComponent("whistle.cact")
+        return downloadBase.appendingPathComponent(variant.relativePath)
     }
 
-    public static func isSupportedLanguage(_ code: String) -> Bool {
-        supportedLanguages.contains(code)
+    public func isSupportedLanguage(_ code: String) -> Bool {
+        variant.isSupportedLanguage(code)
     }
 
     /// Parses a newline-separated keyword list (as stored in preferences)
@@ -480,7 +523,9 @@ extension WhistleEngine: LiveStreamingEngine {
 /// except the one-time model download.
 public final class WhistleEngine: SpeechToTextEngine, Sendable {
     public let identifier: String = "whistle.cactus"
-    public let displayName: String = "Local Whistle (16.9 MB)"
+    public var displayName: String {
+        "Local \(config.variant.displayName) (\(config.variant.approximateSize))"
+    }
     public let isLocal: Bool = true
     public let config: WhistleConfig
     public let actor: WhistleTranscriptionActor
@@ -560,15 +605,16 @@ public enum WhistleModelDownloader {
 
     public static func ensureModelDownloaded(
         config: WhistleConfig,
-        expectedSHA256: String = WhistleConfig.pinnedModelSHA256,
+        expectedSHA256: String? = nil,
         fetcher: Fetcher? = nil
     ) async throws -> URL {
+        let requiredSHA = expectedSHA256 ?? config.variant.sha256
         let targetURL = config.effectiveModelURL
         let fileManager = FileManager.default
 
         if fileManager.fileExists(atPath: targetURL.path) {
             let existing = try Data(contentsOf: targetURL)
-            if sha256Hex(existing) == expectedSHA256 {
+            if sha256Hex(existing) == requiredSHA {
                 return targetURL
             }
             // Corrupt/stale cache: fall through to a fresh verified download.
@@ -580,7 +626,7 @@ public enum WhistleModelDownloader {
         let fetch = fetcher ?? Self.defaultFetcher
         let data: Data
         do {
-            data = try await fetch(WhistleConfig.modelDownloadURL)
+            data = try await fetch(config.variant.downloadURL)
         } catch let error as WhistleTranscriberError {
             throw error
         } catch {
@@ -588,8 +634,8 @@ public enum WhistleModelDownloader {
         }
 
         let actualSHA = sha256Hex(data)
-        guard actualSHA == expectedSHA256 else {
-            throw WhistleTranscriberError.checksumMismatch(expected: expectedSHA256, actual: actualSHA)
+        guard actualSHA == requiredSHA else {
+            throw WhistleTranscriberError.checksumMismatch(expected: requiredSHA, actual: actualSHA)
         }
 
         do {
@@ -600,7 +646,7 @@ public enum WhistleModelDownloader {
             // Write beside the target, then atomically replace, so a crash
             // mid-write can never leave a loadable-looking partial file.
             let tempURL = targetURL.deletingLastPathComponent()
-                .appendingPathComponent(".whistle.cact.tmp-\(UUID().uuidString)")
+                .appendingPathComponent(".\(targetURL.lastPathComponent).tmp-\(UUID().uuidString)")
             try data.write(to: tempURL, options: [.atomic])
             try fileManager.moveItem(at: tempURL, to: targetURL)
         } catch {
@@ -631,12 +677,13 @@ public enum WhistleModelDownloader {
 
     public static func modelStatus(
         config: WhistleConfig,
-        expectedSHA256: String = WhistleConfig.pinnedModelSHA256
+        expectedSHA256: String? = nil
     ) -> ModelStatus {
+        let requiredSHA = expectedSHA256 ?? config.variant.sha256
         let url = config.effectiveModelURL
         guard FileManager.default.fileExists(atPath: url.path) else { return .missing }
         guard let data = try? Data(contentsOf: url) else { return .invalid }
-        return sha256Hex(data) == expectedSHA256 ? .ready : .invalid
+        return sha256Hex(data) == requiredSHA ? .ready : .invalid
     }
 }
 
