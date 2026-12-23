@@ -11,7 +11,7 @@ A minimalist, local-first macOS dictation assistant written in pure Swift 6 for 
 ## Features
 
 - **Push to talk**: hold `Right Option` to speak, release to transcribe and type at the cursor. Accidental taps under 300 ms are discarded. Optional tap-to-toggle mode in Settings for hands-free dictation.
-- **Local engines**: Whistle (16.9 MB, English only, recommended default) and WhisperKit (offline, Neural Engine) run entirely on your Mac. Both support live preview in the HUD; Whistle also supports live insertion.
+- **Local engines**: Whistle and WhisperKit (offline, Neural Engine) run entirely on your Mac. Whistle supports two selectable variants in Settings — the default 16.9 MB model (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`; recommended for English) and an Indonesian ARBO `whistle-id` variant (29.35 MB, `id` and `en`, temporary pin pending benchmark/license confirmation in #81/#82). Both engines support live preview in the HUD; Whistle also supports live insertion.
 - **Cloud providers**: any OpenAI-compatible endpoint (Groq, OpenAI, Fireworks, Together, Ollama, self-hosted) plus first-class engines for Deepgram, Cloudflare Workers AI, AssemblyAI, Speechmatics, Mistral Voxtral, Gemini, ElevenLabs, and Rev.ai. Several stream live preview and opt-in live insertion over WebSocket. Per-provider models, billing, and live conditions differ — see [docs/providers.md](docs/providers.md).
 - **Provider switching**: switch engines in Settings without restarting the app. Batch transcription always remains the release-time paste and fallback; in preview mode the pasted text comes from the batch transcript.
 - **Clipboard-safe paste**: your previous clipboard is restored after dictation, tagged so clipboard managers ignore dictation fragments.
@@ -31,7 +31,7 @@ Hold the trigger, speak, release. Audio is captured and converted in memory at 1
 1. Download the latest release (`Kanso-Dictate-vX.Y.Z-macos-arm64.dmg`) from [Releases](https://github.com/amaldevice/kanso-dictate/releases).
 2. Open the DMG and drag **Kanso Dictate** into the **Applications** folder.
 3. Open **Kanso Dictate** via Spotlight (`Cmd + Space`).
-4. Open **Settings...** from the menu bar. Select **Whistle (Local, 16.9 MB)** as the recommended default Speech-to-Text provider for English (`EN` only — Indonesian/`ID` is not supported yet; use **WhisperKit** or a remote provider for `ID`).
+4. Open **Settings...** from the menu bar. Select **Whistle (Local)** as the recommended default Speech-to-Text provider. Keep the default **Whistle** variant (16.9 MB) for English (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`), or switch to **ARBO whistle-id** (29.35 MB) for offline Indonesian (`id` / `en`; output is lowercase without punctuation, and the checkpoint pin is temporary pending #81/#82). You can also use **WhisperKit** or a remote provider.
 5. Enable **Accessibility** for app control/text insertion and **Input Monitoring** for the global Option hotkey under System Settings → Privacy & Security; refresh status in Settings.
 
 ### Option 2: Build from Source (1-Line Local Install)
