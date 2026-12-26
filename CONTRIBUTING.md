@@ -47,11 +47,13 @@ macOS ties privacy grants (Accessibility, Input Monitoring, Microphone) to the a
 
 ## App Icon
 
-The Dock/Finder icon is built from the design source art in `docs/assets/` (the source ships with a glow that escapes the tile; the pipeline masks it to a clean rounded square). To regenerate after updating the art:
+The Finder icon is built from two pieces of art in `docs/assets/`: `app-icon-1024.png` (3D render, used from 128 px up) and `app-icon-small.svg` (flat, used at 64 px and below, where the 3D shading turns to mush). Both already carry the standard macOS margin (an 824 px tile on a 1024 px canvas). To regenerate after updating the art:
 
 ```bash
-swift scripts/make-icon.swift docs/assets/kanso-dictate-icon-simplified.png Sources/KansoDictate/Resources/AppIcon.icns
+swift scripts/make-icon.swift docs/assets/app-icon-1024.png docs/assets/app-icon-small.svg Sources/KansoDictate/Resources/AppIcon.icns
 ```
+
+The 3D art is rendered from `docs/prototype-logo-gerbang/gate.pipe` with [Bob](https://github.com/Bndrwe/bob). The menu bar icon is drawn in code (`Sources/KansoDictate/App/MenuBarGlyph.swift`).
 
 ---
 

@@ -84,6 +84,8 @@ public struct KansoDictateApp: App {
     @StateObject private var hudController: FloatingHUDController
     @StateObject private var hotkeyStatus = HotkeyStatus()
     @StateObject private var hotkeyService = HotkeyService()
+    // Held as @State, not observed: only the label view redraws per frame.
+    @State private var menuBarIcon: MenuBarIconAnimator
 
     public init() {
         let coordinatorInstance = DictationCoordinator()
@@ -92,6 +94,7 @@ public struct KansoDictateApp: App {
         _coordinator = StateObject(wrappedValue: coordinatorInstance)
         _windowManager = StateObject(wrappedValue: windowManagerInstance)
         _hudController = StateObject(wrappedValue: hudInstance)
+        _menuBarIcon = State(initialValue: MenuBarIconAnimator(coordinator: coordinatorInstance))
         coordinatorInstance.onErrorNotification = { message in
             NSLog("KansoDictate Error: %@", message)
         }
@@ -137,21 +140,6 @@ public struct KansoDictateApp: App {
         }
     }
 
-    private var menuBarIcon: String {
-        switch coordinator.state {
-        case .idle:
-            return "mic"
-        case .recording:
-            return "record.circle.fill"
-        case .transcribing:
-            return "hourglass"
-        case .inserting:
-            return "checkmark.circle.fill"
-        case .error:
-            return "exclamationmark.circle.fill"
-        }
-    }
-
     private var statusMessage: String {
         switch coordinator.state {
         case .idle:
@@ -168,7 +156,7 @@ public struct KansoDictateApp: App {
     }
 
     public var body: some Scene {
-        MenuBarExtra(menuBarTitle, systemImage: menuBarIcon) {
+        MenuBarExtra {
             Text(statusMessage)
                 .font(.headline)
                 .help(statusMessage)
@@ -223,6 +211,8 @@ public struct KansoDictateApp: App {
                 NSApplication.shared.terminate(nil)
             }
             .keyboardShortcut("q")
+        } label: {
+            MenuBarLabel(icon: menuBarIcon, title: menuBarTitle)
         }
         .onChange(of: coordinator.state) { _ in
             if coordinator.state == .idle {
