@@ -182,7 +182,7 @@ final class TaggedLiveEngine: LiveStreamingEngine, @unchecked Sendable {
             self.stopDelayMs = stopDelayMs
         }
         func process(chunk: [Float]) async throws -> LiveStreamStep {
-            let n = count.withLock { defer { $0 += 1 }; return $0 }
+            let n = count.withLock { value in defer { value += 1 }; return value }
             let delta = scripted.map { n < $0.count ? $0[n] : "" } ?? "\(prefix)\(n)"
             return LiveStreamStep(committedDelta: delta, pendingText: "")
         }
