@@ -349,6 +349,8 @@ public actor WhistleTranscriptionActor {
     private var pendingStreamCreationID: UUID?
     private var nativeBusy = false
     private var nativeWaiters: [CheckedContinuation<Void, Never>] = []
+    private var switchingVariant = false
+    private var variantWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(runtimeLoader: RuntimeLoader? = nil) {
         self.runtimeLoader = runtimeLoader ?? Self.defaultRuntimeLoader
@@ -476,7 +478,29 @@ public actor WhistleTranscriptionActor {
     /// Callers must enter `exclusively` right after this returns (with no other
     /// `await` in between): their place in the queue is then ahead of any later
     /// variant switch, which cannot swap the runtime underneath them.
+    ///
+    /// Callers that need a load take turns. Without that, two callers wanting
+    /// different variants keep replacing each other's model before either one
+    /// gets to use it.
     private func ensureRuntime(for config: WhistleConfig) async throws -> any WhistleRuntime {
+        if case .ready(let loadedVariant, let runtime) = state, loadedVariant == config.variant {
+            return runtime
+        }
+        if switchingVariant {
+            // The finishing caller hands over directly, so the flag stays true.
+            await withCheckedContinuation { variantWaiters.append($0) }
+        } else {
+            switchingVariant = true
+        }
+        // The next caller only resumes once this one has suspended, which is
+        // after it has entered `exclusively` with the runtime returned here.
+        defer {
+            if variantWaiters.isEmpty {
+                switchingVariant = false
+            } else {
+                variantWaiters.removeFirst().resume()
+            }
+        }
         while true {
             if case .ready(let loadedVariant, let runtime) = state, loadedVariant == config.variant {
                 return runtime

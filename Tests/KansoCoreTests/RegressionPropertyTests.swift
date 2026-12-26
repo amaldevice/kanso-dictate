@@ -412,6 +412,9 @@ private func coordinatorAndActorRegressions() async {
         let trace = ops.map { "\($0.kind):\($0.variant.id)" }
         try require(maxConcurrent.value <= 1, "\(maxConcurrent.value) native calls ran at once for ops \(trace)")
         try require(runtimes.value.allSatisfy { $0.callsAfterUnload.value == 0 }, "native call after unloadModels() for ops \(trace)")
+        // Callers wanting different variants once reloaded each other's model
+        // thousands of times. An unload() may cost its victim one more load.
+        try require(runtimes.value.count <= 2 * ops.count, "\(runtimes.value.count) loads for ops \(trace)")
         try require(runtimes.value.allSatisfy(\.isUnloaded), "a replaced runtime was never unloaded for ops \(trace)")
     }
 }
