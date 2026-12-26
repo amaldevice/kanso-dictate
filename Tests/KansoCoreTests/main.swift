@@ -4,6 +4,28 @@ import Combine
 import KansoCore
 print("Running KansoCore test suite...")
 
+// Line-buffered, so output written before a trap still reaches a log file.
+setvbuf(stdout, nil, _IOLBF, 0)
+
+// `--properties [group...]` runs only the property suites (all groups by
+// default); separate groups are independent and can run in parallel.
+if let flag = CommandLine.arguments.firstIndex(of: "--properties") {
+    let groups = CommandLine.arguments[(flag + 1)...]
+    await runPropertyTests(groups: groups.isEmpty ? propertyGroups.map(\.name) : Array(groups))
+    Properties.finish()
+    print("All selected properties hold.")
+    exit(0)
+}
+
+// `--suites [name...]` runs only the named example suites. With
+// `--skip-suites` for the rest, a full run splits into parallel processes.
+if let flag = CommandLine.arguments.firstIndex(of: "--suites") {
+    let names = CommandLine.arguments[(flag + 1)...]
+    try await runTestSuites(names.isEmpty ? testSuites.map(\.name) : Array(names))
+    print("All selected suites passed.")
+    exit(0)
+}
+
 // Test 1: TranscriptionResult properties
 let now = Date()
 let result = TranscriptionResult(
@@ -386,6 +408,8 @@ func testMicroTapGuard() async {
     let mockEngineA = MockSTTEngine()
     let coordinatorA = DictationCoordinator(
         recorder: mockRecorderA,
+        injector: isolatedInjector(),
+        historyStore: isolatedHistoryStore(),
         activeEngine: mockEngineA
     )
 
@@ -403,6 +427,8 @@ func testMicroTapGuard() async {
     let mockEngineB = MockSTTEngine()
     let coordinatorB = DictationCoordinator(
         recorder: mockRecorderB,
+        injector: isolatedInjector(),
+        historyStore: isolatedHistoryStore(),
         activeEngine: mockEngineB
     )
     coordinatorB.startDictation()
@@ -415,6 +441,8 @@ func testMicroTapGuard() async {
     let mockEngineC = MockSTTEngine()
     let coordinatorC = DictationCoordinator(
         recorder: mockRecorderC,
+        injector: isolatedInjector(),
+        historyStore: isolatedHistoryStore(),
         activeEngine: mockEngineC
     )
     coordinatorC.startDictation()
@@ -437,6 +465,8 @@ func testErrorNotificationAndRecovery() async {
     let mockEngine = MockFailingSTTEngine(errorMessage: "Simulated network failure")
     let coordinator = DictationCoordinator(
         recorder: mockRecorder,
+        injector: isolatedInjector(),
+        historyStore: isolatedHistoryStore(),
         activeEngine: mockEngine
     )
 
@@ -531,6 +561,8 @@ func testDynamicEngineSwitching() async {
 
     let coordinator = DictationCoordinator(
         recorder: recorder,
+        injector: isolatedInjector(),
+        historyStore: isolatedHistoryStore(),
         activeEngine: localEngine
     )
 
@@ -2290,25 +2322,11 @@ func testTrimmedFactoryCredentials() async {
 
 await testTrimmedFactoryCredentials()
 print("✔ DictationCoordinator trimmed credentials verified")
-await runCoordinatorPipelineTests()
-try await runWhisperActorStateTests()
-try await runWhistleEngineTests()
-try await runLiveInsertionTests()
-runTriggerAndPolishTests()
-runHUDStateMachineTests()
-await runAudioRecorderStateTests()
-await runPermissionPollingTests()
-try await runBatchJobPollingTests()
-await runEventTapStateMachineTests()
-try await runLivePushBridgeTests()
-try await runDeepgramLiveTests()
-await runLiveInsertionPreferenceTests()
-try await runCloudflareDeepgramLiveTests()
-try await runAssemblyAILiveTests()
-try await runSpeechmaticsLiveTests()
-try await runMistralRealtimeLiveTests()
-try await runGeminiLiveTests()
-try await runOpenAIRealtimeLiveTests()
-try await runElevenLabsLiveTests()
-try await runRevAILiveTests()
+if !CommandLine.arguments.contains("--skip-suites") {
+    try await runTestSuites(testSuites.map(\.name))
+}
+if !CommandLine.arguments.contains("--skip-properties") {
+    await runPropertyTests(groups: propertyGroups.map(\.name))
+    Properties.finish()
+}
 print("All KansoCore tests passed successfully! 🎉")

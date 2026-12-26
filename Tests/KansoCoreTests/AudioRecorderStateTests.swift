@@ -124,6 +124,30 @@ func runAudioRecorderStateTests() async {
     }
     print("✔ AudioRecorder initial .idle state and idle stop error verified")
 
+    // Input level: 0 when idle or silent, rises with loudness, and stays in 0...1
+    do {
+        let engine = MockAudioCaptureEngine()
+        let recorder = AudioRecorder(engine: engine)
+        precondition(recorder.inputLevel == 0, "Expected level 0 when idle")
+        try recorder.startRecording()
+        precondition(recorder.inputLevel == 0, "Expected level 0 before any audio")
+        var levels: [Float] = []
+        for amplitude: Float in [0, 0.03, 0.2, 1] {
+            // One second each, so the last 100 ms hold only this amplitude.
+            let count = Int(engine.inputFormat().sampleRate)
+            engine.emitBuffer(samples: (0..<count).map { amplitude * sin(Float($0) * 0.1) })
+            levels.append(recorder.inputLevel)
+        }
+        precondition(levels[0] == 0, "Expected level 0 for silence, got \(levels[0])")
+        precondition(levels[0] < levels[1] && levels[1] < levels[2] && levels[2] <= levels[3], "Level must follow loudness: \(levels)")
+        precondition(levels[3] == 1, "Expected full-scale audio to clamp to 1, got \(levels[3])")
+        _ = try recorder.stopRecording()
+        precondition(recorder.inputLevel == 0, "Expected level 0 after stop")
+    } catch {
+        preconditionFailure("Unexpected error: \(error)")
+    }
+    print("✔ AudioRecorder input level verified")
+
     // Slice 2: Tap callbacks ignore buffers unless state == .recording
     do {
         let engine = MockAudioCaptureEngine()

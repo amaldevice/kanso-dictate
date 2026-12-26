@@ -119,6 +119,20 @@ public final class AudioRecorder: @unchecked Sendable {
         lock.withLock { _emittedChunkCount }
     }
 
+    /// Loudness of the last 100 ms of the recording, 0 (silence) to 1 (loud
+    /// speech). Read by UI on demand, so the audio thread does no extra work.
+    public var inputLevel: Float {
+        let recent = lock.withLock { () -> [Float] in
+            guard _state == .recording else { return [] }
+            return Array(accumulatedSamples.suffix(Int(targetSampleRate / 10)))
+        }
+        guard !recent.isEmpty else { return 0 }
+        let rms = (recent.reduce(0) { $0 + $1 * $1 } / Float(recent.count)).squareRoot()
+        guard rms > 0 else { return 0 }
+        // Map -50 dBFS (room noise) … -10 dBFS (loud speech) to 0…1.
+        return min(max((20 * log10(rms) + 50) / 40, 0), 1)
+    }
+
     /// Creates the per-session chunk stream consumed by live STT engines.
     /// Call before `startRecording()`; the stream finishes on stop (after
     /// flushing any partial chunk), so each dictation gets a fresh stream.
@@ -158,20 +172,17 @@ public final class AudioRecorder: @unchecked Sendable {
 
     /// Flushes any partial chunk, then finishes the chunk stream.
     private func flushAndFinishChunkStream() {
-        var remainder: [Float]?
         var continuation: AsyncStream<[Float]>.Continuation?
         lock.withLock {
             continuation = chunkContinuation
             chunkContinuation = nil
             if !chunkBuffer.isEmpty {
-                remainder = chunkBuffer
+                continuation?.yield(chunkBuffer)
                 chunkBuffer.removeAll(keepingCapacity: false)
                 _emittedChunkCount += 1
             }
         }
-        if let remainder {
-            continuation?.yield(remainder)
-        }
+        // Outside the lock: finishing runs `onTermination`, which takes it.
         continuation?.finish()
     }
 
@@ -267,25 +278,21 @@ public final class AudioRecorder: @unchecked Sendable {
             if status != .error, let channelData = convertedBuffer.floatChannelData?[0] {
                 let frameCount = Int(convertedBuffer.frameLength)
                 let newSamples = Array(UnsafeBufferPointer(start: channelData, count: frameCount))
-                var readyChunks: [[Float]] = []
-                var continuation: AsyncStream<[Float]>.Continuation?
                 self.lock.withLock {
                     guard self._state == .recording else { return }
                     self.accumulatedSamples.append(contentsOf: newSamples)
-                    if self.chunkContinuation != nil {
+                    // Yielding under the lock keeps chunks ordered with the
+                    // final flush in `stopRecording()`, which may run while
+                    // this callback is still in flight. The stream buffers
+                    // without bound, so it never blocks the audio thread.
+                    if let continuation = self.chunkContinuation {
                         self.chunkBuffer.append(contentsOf: newSamples)
                         while self.chunkBuffer.count >= self.chunkSize {
-                            readyChunks.append(Array(self.chunkBuffer.prefix(self.chunkSize)))
+                            continuation.yield(Array(self.chunkBuffer.prefix(self.chunkSize)))
                             self.chunkBuffer.removeFirst(self.chunkSize)
                             self._emittedChunkCount += 1
                         }
                     }
-                    continuation = self.chunkContinuation
-                }
-                // Yield outside the lock; the stream is unbounded-buffered so
-                // this never blocks the audio thread.
-                for chunk in readyChunks {
-                    continuation?.yield(chunk)
                 }
             }
         }

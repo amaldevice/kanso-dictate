@@ -22,9 +22,11 @@ This skill runs a TLA+ model check against the clipboard ownership protocol shar
    - *Harm if broken:* The user's original clipboard is permanently lost and replaced with `delta1`.
    - *Status at sync commit:* **Holds**.
 
+A pending one-shot `inject(text:)` restore is part of the model. Safeguard `InheritOneShot`: `beginLiveSession()` takes over the user's clipboard from it (`takeUserClipboard()`). Broken before: a session begun within the restore delay kept the dictated text as "the user's clipboard". `scripts/verify-formal-mutants.sh` turns the safeguard off and requires `NoTransientDeltaSnapshot` to break.
+
 ## Coverage record
 
-- **Sync commit:** `b9ffeda` (last confirmed commit where this model matches the Swift code)
+- **Sync commit:** the commit that last changed the model (`git log -1 --format=%h -- .agents/skills/verify-live-insertion-clipboard/LiveInsertionClipboard.tla`); the model was matched to the Swift code in that same commit
 - **Covered files and functions:**
   - `Sources/KansoCore/Coordinator/DictationCoordinator.swift`:
     - `startDictation()`
@@ -36,6 +38,8 @@ This skill runs a TLA+ model check against the clipboard ownership protocol shar
     - `TextInjector.captureSnapshot(from:)`
     - `TextInjector.restoreSnapshot(_:to:expectedChangeCount:)`
     - `TextInjector.stageTransientText(_:)`
+    - `TextInjector.inject(text:)`
+    - `TextInjector.takeUserClipboard()`
     - `TextInjector.beginLiveSession()`
     - `LiveTextInjectorSession.append(_:)`
     - `LiveTextInjectorSession.claimFinish()`
@@ -49,7 +53,7 @@ Only move the **Sync commit** forward after confirming that every action and gua
 Run:
 
 ```sh
-git diff --name-only b9ffeda..HEAD -- \
+git diff --name-only "$(git log -1 --format=%h -- .agents/skills/verify-live-insertion-clipboard/LiveInsertionClipboard.tla)"..HEAD -- \
   Sources/KansoCore/Coordinator/DictationCoordinator.swift \
   Sources/KansoCore/Injection/TextInjector.swift
 ```
@@ -71,8 +75,8 @@ Read every result using `/statechart`'s report and chart.
 
 - At most **2 sequential sessions** (`S1`, `S2`), **1 committed delta per session**, **at most 1 external mid-session user copy**, and **2 applications** (`appA`, `appB`).
 - Does **not** model:
-  - `setEngine(_:)` mid-live-insertion (which cancels `liveLoopTask` and falls back to batch transcription of the full recording, potentially duplicating already-inserted deltas).
-  - `TextInjector.inject(text:targetApp:)` one-shot batch injection overlapping with a live session's delayed restore (same underlying `restoreDelayMs` race applies).
+  - `setEngine(_:)` (covered by `verify-engine-switch-live`).
+  - Two overlapping one-shot `inject(text:)` calls (covered by the clipboard property in `InvariantPropertyTests.swift`).
   - `CGEvent` keystroke synthesis (`postPasteKeystroke()`) or macOS Accessibility permission checks.
   - Non-string pasteboard representations (modeled abstractly as a single content token).
   - History persistence (`HistoryStore`) or `isIncomplete` flag accuracy.

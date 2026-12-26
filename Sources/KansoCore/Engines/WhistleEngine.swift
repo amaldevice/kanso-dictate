@@ -253,8 +253,9 @@ public protocol WhistleRuntime: Sendable {
 }
 
 /// Background actor strictly serializing access to the Whistle native engine.
-/// The Cactus C API keeps global engine state, so every load/transcribe call
-/// funnels through this actor (mirrors `WhisperTranscriptionActor`).
+/// The Cactus C API keeps global engine state, so every native call runs
+/// inside `exclusively`: actor isolation alone is not enough, because the
+/// actor is reentrant while it awaits a native call.
 public actor WhistleTranscriptionActor {
     public typealias RuntimeLoader = @Sendable (WhistleConfig) async throws -> any WhistleRuntime
 
@@ -269,8 +270,8 @@ public actor WhistleTranscriptionActor {
     private var activeStreamSession: (any LiveStreamSession)?
     private var activeStreamID: UUID?
     private var pendingStreamCreationID: UUID?
-    private var activeProcessCount: Int = 0
-    private var drainWaiters: [CheckedContinuation<Void, Never>] = []
+    private var nativeBusy = false
+    private var nativeWaiters: [CheckedContinuation<Void, Never>] = []
 
     public init(runtimeLoader: RuntimeLoader? = nil) {
         self.runtimeLoader = runtimeLoader ?? Self.defaultRuntimeLoader
@@ -342,11 +343,13 @@ public actor WhistleTranscriptionActor {
             throw STTError.emptyAudioData
         }
 
-        return try await runtime.transcribe(
-            audioSamples: audioSamples,
-            language: language,
-            keywords: keywords
-        )
+        return try await exclusively {
+            try await runtime.transcribe(
+                audioSamples: audioSamples,
+                language: language,
+                keywords: keywords
+            )
+        }
     }
 
     /// Begins a streaming session. Any previous active session is stopped
@@ -365,41 +368,42 @@ public actor WhistleTranscriptionActor {
         if let existing = activeStreamSession {
             activeStreamSession = nil
             activeStreamID = nil
-            _ = try? await existing.stop()
+            _ = try? await exclusively { try await existing.stop() }
         }
         guard pendingStreamCreationID == creationID else { throw CancellationError() }
-        let rawSession = try await runtime.makeStreamSession(language: language, keywords: keywords)
-        guard pendingStreamCreationID == creationID else {
-            _ = try? await rawSession.stop()
-            throw CancellationError()
-        }
-        pendingStreamCreationID = nil
         let id = UUID()
-        activeStreamSession = rawSession
-        activeStreamID = id
+        try await exclusively {
+            let rawSession = try await runtime.makeStreamSession(language: language, keywords: keywords)
+            guard self.pendingStreamCreationID == creationID else {
+                // Stopped in the same section: queued separately, this could
+                // run after the unload that superseded us.
+                _ = try? await rawSession.stop()
+                throw CancellationError()
+            }
+            self.pendingStreamCreationID = nil
+            self.activeStreamSession = rawSession
+            self.activeStreamID = id
+        }
         return WhistleActorStreamSession(actor: self, id: id)
     }
 
-    private func beginProcessCall() {
-        activeProcessCount += 1
-    }
-
-    private func endProcessCall() {
-        activeProcessCount -= 1
-        if activeProcessCount == 0 && !drainWaiters.isEmpty {
-            let waiters = drainWaiters
-            drainWaiters.removeAll(keepingCapacity: false)
-            for waiter in waiters {
-                waiter.resume()
+    /// Runs `body` with no other native call in flight, first come first
+    /// served. Never nest it: the inner call would wait for the outer one.
+    private func exclusively<T: Sendable>(_ body: () async throws -> T) async rethrows -> T {
+        if nativeBusy {
+            // The finishing call hands over directly, so `nativeBusy` stays true.
+            await withCheckedContinuation { nativeWaiters.append($0) }
+        } else {
+            nativeBusy = true
+        }
+        defer {
+            if nativeWaiters.isEmpty {
+                nativeBusy = false
+            } else {
+                nativeWaiters.removeFirst().resume()
             }
         }
-    }
-
-    private func waitForActiveProcesses() async {
-        guard activeProcessCount > 0 else { return }
-        await withCheckedContinuation { continuation in
-            drainWaiters.append(continuation)
-        }
+        return try await body()
     }
 
     func processStreamChunk(id: UUID, chunk: [Float]) async throws -> LiveStreamStep {
@@ -409,9 +413,11 @@ public actor WhistleTranscriptionActor {
         guard !chunk.isEmpty else {
             throw STTError.emptyAudioData
         }
-        beginProcessCall()
-        defer { endProcessCall() }
-        return try await session.process(chunk: chunk)
+        return try await exclusively {
+            // Superseded or unloaded while queued: the native stream is gone.
+            guard self.activeStreamID == id else { throw WhistleTranscriberError.notInitialized }
+            return try await session.process(chunk: chunk)
+        }
     }
 
     func stopStreamSession(id: UUID) async throws -> LiveStreamStep {
@@ -420,7 +426,7 @@ public actor WhistleTranscriptionActor {
         }
         activeStreamSession = nil
         activeStreamID = nil
-        return try await session.stop()
+        return try await exclusively { try await session.stop() }
     }
 
     public func unload() async {
@@ -436,11 +442,14 @@ public actor WhistleTranscriptionActor {
             let streamToStop = activeStreamSession
             activeStreamSession = nil
             activeStreamID = nil
-            await waitForActiveProcesses()
-            if let streamToStop {
-                _ = try? await streamToStop.stop()
+            // One exclusive section: in-flight native calls finish first and
+            // nothing runs between stopping the stream and unloading.
+            await exclusively {
+                if let streamToStop {
+                    _ = try? await streamToStop.stop()
+                }
+                await runtime.unloadModels()
             }
-            await runtime.unloadModels()
         }
     }
 }

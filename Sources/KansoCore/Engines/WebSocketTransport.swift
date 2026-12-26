@@ -100,6 +100,12 @@ public final class URLSessionWebSocketTransport: WebSocketTransport, @unchecked 
         ) {
             owner?.notifyClose(closeCode: closeCode)
         }
+
+        /// A failed handshake (refused, DNS, 401) completes the task without
+        /// ever reporting a close.
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            owner?.failOpenWaiters(error?.localizedDescription ?? "WebSocket ended before opening")
+        }
     }
 
     private let lock = NSLock()
@@ -158,7 +164,7 @@ public final class URLSessionWebSocketTransport: WebSocketTransport, @unchecked 
         } catch let error as STTError {
             throw error
         } catch {
-            throw STTError.networkError(String(describing: error))
+            throw STTError.networkError(error.localizedDescription)
         }
     }
 
@@ -197,7 +203,10 @@ public final class URLSessionWebSocketTransport: WebSocketTransport, @unchecked 
                 }
                 throw WebSocketAbnormalCloseError(closeCode: recorded.rawValue)
             }
-            throw STTError.networkError(String(describing: error))
+            // Never `String(describing:)`: a URL error prints the failing
+            // URL, whose query carries the API key for some providers, and
+            // this text reaches the HUD and the system log.
+            throw STTError.networkError(error.localizedDescription)
         }
     }
 
@@ -225,30 +234,26 @@ public final class URLSessionWebSocketTransport: WebSocketTransport, @unchecked 
     }
 
     private func notifyClose(closeCode: URLSessionWebSocketTask.CloseCode) {
-        let waiters: [CheckedContinuation<Void, Error>] = lock.withLock {
+        lock.withLock {
             // Record the outcome always (first close wins) so a
             // pending/future `receive()` failure can be classified
             // clean vs abnormal even after a successful open.
             if recordedCloseCode == nil {
                 recordedCloseCode = closeCode
             }
-            if !isOpen && openFailure == nil {
-                openFailure = STTError.networkError(
-                    "WebSocket closed before opening (code \(closeCode.rawValue))"
-                )
-            }
-            let pending = openWaiters
-            openWaiters = []
-            return pending
         }
-        // Only waiters that were still waiting for open are failed; if the
-        // socket had already opened there are none.
-        for waiter in waiters {
-            if let openFailure {
-                waiter.resume(throwing: openFailure)
-            } else {
-                waiter.resume()
-            }
+        failOpenWaiters("WebSocket closed before opening (code \(closeCode.rawValue))")
+    }
+
+    /// Fails current and future `connect()` calls unless the socket opened
+    /// (then nobody is waiting). The first reason wins.
+    private func failOpenWaiters(_ reason: String) {
+        let (waiters, failure): ([CheckedContinuation<Void, Error>], STTError) = lock.withLock {
+            let failure = openFailure ?? .networkError(reason)
+            if !isOpen { openFailure = failure }
+            defer { openWaiters = [] }
+            return (openWaiters, failure)
         }
+        waiters.forEach { $0.resume(throwing: failure) }
     }
 }

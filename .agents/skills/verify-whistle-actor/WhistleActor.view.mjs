@@ -1,45 +1,34 @@
-export const title = "WhistleTranscriptionActor Reentrancy (process vs unload)";
+export const title = "WhistleTranscriptionActor native call exclusivity";
 
-export const colors = {
-  ready: "blue",
-  streaming: "teal",
-  unloading: "yellow",
-  race: "orange",
-};
+export const colors = { ready: "blue", busy: "teal", unloading: "yellow", race: "orange" };
+
+const list = (x) => (Array.isArray(x) ? x : Object.values(x || {}));
+const native = (v) => list(v.running).filter((o) => o.real);
 
 export const state = (v) => {
-  if (v.unloadRace) return "Race: unloadModels() during process(chunk:)";
-  if (v.inUnload) return "Unloading runtime";
-  if (!v.runtimeLoaded) return v.inProcess !== 0 ? "Unloaded while process in flight" : "Unloaded";
-  if (v.inProcess !== 0) return "Processing chunk in native runtime";
-  if (v.activeID !== 0) return "Stream active";
-  return "Ready (no stream)";
+  const ops = native(v).map((o) => o.kind).sort();
+  if (ops.length > 1) return `Race: ${ops.join(" + ")}`;
+  if (v.nativeUnloaded) return ops.length ? `Race: ${ops[0]} after unload` : "Unloaded";
+  const base = ops.length ? `Native ${ops[0]}` : v.activeID !== 0 ? "Stream open, idle" : "Ready";
+  return list(v.queue).length ? `${base}, callers queued` : base;
 };
 
 export const group = (v) => {
-  if (v.unloadRace) return "race";
-  if (v.inUnload) return "unloading";
-  if (v.inProcess !== 0 || v.activeID !== 0) return "streaming";
-  return "ready";
+  const ops = native(v);
+  if (ops.length > 1 || (v.nativeUnloaded && ops.length)) return "race";
+  if (!v.loaded) return "unloading";
+  return ops.length ? "busy" : "ready";
 };
 
-export const step = (action, from, to) => {
-  switch (action) {
-    case "StartStream":
-      return "make stream session";
-    case "BeginProcessChunk":
-      return "enter process(chunk:)";
-    case "FinishProcessChunk":
-      return "finish process(chunk:)";
-    case "StopStream":
-      return "stop stream";
-    case "BeginUnload":
-      return "unload() enters";
-    case "FinishUnload":
-      return "unload() completes";
-    case "Done":
-      return null;
-    default:
-      return action;
-  }
-};
+export const step = (action) =>
+  ({
+    Transcribe: "transcribe()",
+    MakeStream: "makeStreamSession()",
+    ProcessChunk: "process(chunk:)",
+    StopStream: "stop stream",
+    StopStaleHandle: "stop via old handle",
+    Unload: "unload()",
+    NativeReturns: "native call returns",
+    Return: "native call returns",
+    Done: null,
+  })[action] ?? (action === "Done" ? null : action);

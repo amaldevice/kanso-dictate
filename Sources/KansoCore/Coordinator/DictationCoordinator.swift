@@ -100,6 +100,9 @@ public final class DictationCoordinator: ObservableObject {
         return max(0, chunked.emittedChunkCount - liveProcessedChunkCount)
     }
 
+    /// Start/stop feedback sounds. Off in tests that run many dictations.
+    public var feedbackSoundsEnabled: Bool = true
+
     public var onErrorNotification: (@MainActor (String) -> Void)?
     public let recorder: any AudioRecordingService
     public let injector: TextInjector
@@ -116,6 +119,9 @@ public final class DictationCoordinator: ObservableObject {
     private var liveFocusLost: Bool = false
     private var recordingWatchdogTask: Task<Void, Never>?
     private var pendingEngine: (any SpeechToTextEngine)?
+    /// Monotonic start of the current recording; the duration cap counts from here.
+    private var recordingStartedAt: TimeInterval = 0
+    private var lastRecordingDuration: Double = 0
 
     public init(
         recorder: any AudioRecordingService = AudioRecorder(),
@@ -150,14 +156,22 @@ public final class DictationCoordinator: ObservableObject {
     /// the in-flight session untouched. Recording continues either way and
     /// finishes through the batch path on stop.
     public func setEngine(_ newEngine: any SpeechToTextEngine) {
+        // Settings saves on every keystroke. An identical WhisperKit engine
+        // would only throw away the loaded model (each owns its own).
+        if let current = activeEngine as? WhisperKitEngine,
+           let new = newEngine as? WhisperKitEngine,
+           current.config == new.config {
+            pendingEngine = nil
+            return
+        }
         let identifierChanged = newEngine.identifier != activeEngine.identifier
-        // If live insertion already pasted text into the target app, defer the
-        // switch until this session finishes so the batch path cannot re-paste
-        // the entire recording on top of already-inserted deltas.
-        if liveLoopTask != nil,
-           identifierChanged,
-           liveInsertionSession != nil,
-           !liveInsertedText.isEmpty {
+        // Defer the switch until this session finishes when either:
+        // - live insertion already pasted text, so the batch path cannot
+        //   re-paste the whole recording on top of it; or
+        // - recording has stopped and the finish task is waiting on the loop:
+        //   superseding it now would strand the state at `.transcribing`.
+        if liveLoopTask != nil, identifierChanged,
+           state != .recording || (liveInsertionSession != nil && !liveInsertedText.isEmpty) {
             pendingEngine = newEngine
             return
         }
@@ -338,9 +352,9 @@ public final class DictationCoordinator: ObservableObject {
     /// alongside recording; otherwise behaviour is exactly the batch path.
     public func startDictation() {
         guard state != .recording else { return }
+        recordInterruptedInsertion(durationSeconds: lastRecordingDuration)
         let generation = invalidatePipeline()
         resetLivePreview()
-        applyPendingEngine()
 
         if recorder.isRecording {
             _ = try? recorder.stopRecording()
@@ -355,6 +369,7 @@ public final class DictationCoordinator: ObservableObject {
         do {
             try recorder.startRecording()
             state = .recording
+            recordingStartedAt = ProcessInfo.processInfo.systemUptime
             playFeedbackSound(named: "Tink")
             startRecordingWatchdog(generation: generation)
             if let liveEngine, let chunkStream {
@@ -373,6 +388,26 @@ public final class DictationCoordinator: ObservableObject {
         guard !existing.isEmpty else { return delta }
         let needsSpace = !(existing.last?.isWhitespace ?? false) && !(delta.first?.isWhitespace ?? false)
         return needsSpace ? existing + " " + delta : existing + delta
+    }
+
+    /// The part of `text` after `inserted` (always its prefix). Counted in
+    /// Unicode scalars: appending a combining mark, or "\n" after "\r", merges
+    /// into the last Character, so counting Characters would drop it.
+    nonisolated static func remainder(of text: String, after inserted: String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.dropFirst(inserted.unicodeScalars.count)))
+    }
+
+    /// Saves text already pasted by a live insertion that will never reach
+    /// its normal finish, so nothing in the user's document is missing from
+    /// history. `liveLoopTask` is nil once the finish path has recorded it.
+    private func recordInterruptedInsertion(durationSeconds: Double) {
+        guard liveLoopTask != nil, !liveInsertedText.isEmpty else { return }
+        recordHistory(
+            text: liveInsertedText,
+            durationSeconds: durationSeconds,
+            engineIdentifier: (liveEngine ?? activeEngine).identifier,
+            isIncomplete: true
+        )
     }
 
     /// Applies one live-append outcome to insertion state. `.clipboardChanged`
@@ -416,12 +451,19 @@ public final class DictationCoordinator: ObservableObject {
         let cap = maxRecordingDuration
         guard cap > 0 else { recordingWatchdogTask = nil; return }
         let warningLead = min(15, cap * 0.25)
+        // From the start of the recording, not of this watchdog: an engine
+        // switch re-arms it and must not extend the cap.
+        let deadline = recordingStartedAt + cap
+        func sleep(until instant: TimeInterval) async {
+            let remaining = max(0, instant - ProcessInfo.processInfo.systemUptime)
+            try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+        }
         recordingWatchdogTask = Task { [weak self] in
             guard let self else { return }
-            try? await Task.sleep(nanoseconds: UInt64(max(0, cap - warningLead) * 1_000_000_000))
+            await sleep(until: deadline - warningLead)
             guard !Task.isCancelled, self.pipelineGeneration == generation, self.state == .recording else { return }
             self.liveSessionNearLimit = true
-            try? await Task.sleep(nanoseconds: UInt64(warningLead * 1_000_000_000))
+            await sleep(until: deadline)
             guard !Task.isCancelled, self.pipelineGeneration == generation, self.state == .recording else { return }
             self.stopDictation(forceCommit: true)
         }
@@ -432,6 +474,7 @@ public final class DictationCoordinator: ObservableObject {
         recordingWatchdogTask = nil
     }
 
+    /// Ends the live session's state; an engine switch deferred for it lands now.
     private func resetLivePreview() {
         liveSessionNearLimit = false
         // Synchronously restore clipboard ownership before any new cycle
@@ -448,6 +491,7 @@ public final class DictationCoordinator: ObservableObject {
         liveProcessedChunkCount = 0
         liveEngine = nil
         liveInsertionSession = nil
+        applyPendingEngine()
     }
 
     /// Consumes recorder chunks for the whole recording, publishing preview
@@ -478,7 +522,9 @@ public final class DictationCoordinator: ObservableObject {
                 // Capability-gated upstream: this loop only runs when the
                 // active engine conforms to `LiveStreamingEngine`, so the
                 // generalized toggle needs no provider check here (#54).
-                if self.liveInsertionEnabled {
+                // A loop superseded while its stream was opening must not
+                // claim the clipboard: the newer cycle may already hold it.
+                if self.liveInsertionEnabled, self.pipelineGeneration == generation {
                     let injectorSession = self.injector.beginLiveSession()
                     insertionSession = injectorSession
                     self.liveInsertionSession = injectorSession
@@ -491,7 +537,7 @@ public final class DictationCoordinator: ObservableObject {
                     self.livePendingText = step.pendingText
                     self.liveProcessedChunkCount += 1
                     if let insertionSession, !self.liveFocusLost {
-                        let suffix = String(self.liveCommittedText.dropFirst(self.liveInsertedText.count))
+                        let suffix = Self.remainder(of: self.liveCommittedText, after: self.liveInsertedText)
                         if !suffix.isEmpty {
                             self.applyInsertionResult(
                                 try insertionSession.append(suffix),
@@ -536,6 +582,7 @@ public final class DictationCoordinator: ObservableObject {
         do {
             let recording = try recorder.stopRecording()
             cancelRecordingWatchdog()
+            lastRecordingDuration = recording.durationSeconds
             guard recording.durationSeconds >= 0.3 || forceCommit else {
                 // Micro-tap guard: abort without error, alert, or STT invocation.
                 // Cancelling the live loop (via invalidatePipeline) discards any
@@ -594,6 +641,9 @@ public final class DictationCoordinator: ObservableObject {
                 }
             }
         } catch {
+            recordInterruptedInsertion(
+                durationSeconds: ProcessInfo.processInfo.systemUptime - recordingStartedAt
+            )
             invalidatePipeline()
             resetLivePreview()
             state = .error("Failed to stop recording: \(error.localizedDescription)")
@@ -612,14 +662,14 @@ public final class DictationCoordinator: ObservableObject {
         guard !text.isEmpty else { return true }
         state = .inserting
         try await injector.inject(text: text)
-        guard !Task.isCancelled, pipelineGeneration == generation else { return false }
+        // Pasted, so it belongs in history even if superseded meanwhile.
         recordHistory(
             text: text,
             durationSeconds: durationSeconds,
             engineIdentifier: engineIdentifier,
             isIncomplete: false
         )
-        return true
+        return !Task.isCancelled && pipelineGeneration == generation
     }
 
     /// Finalizes a live-preview dictation after recording stops: waits for the
@@ -717,11 +767,11 @@ public final class DictationCoordinator: ObservableObject {
         let fullText = liveFinalStep.map {
             Self.joinedTranscript(liveCommittedText, $0.committedDelta)
         } ?? liveCommittedText
-        var failure = liveLoopError
+        let failure = liveLoopError
         var insertionFailure: Error?
 
         if failure == nil && !liveFocusLost {
-            let suffix = String(fullText.dropFirst(liveInsertedText.count))
+            let suffix = Self.remainder(of: fullText, after: liveInsertedText)
             if !suffix.isEmpty {
                 do {
                     applyInsertionResult(try insertion.append(suffix), insertedText: fullText)
@@ -731,84 +781,48 @@ public final class DictationCoordinator: ObservableObject {
             }
         }
 
+        let savedText: String
+        let endState: DictationState
+        var notice: String?
+        if let failure {
+            // Stream died: record what landed in the document (or the full
+            // known transcript when insertion had already paused), flagged.
+            savedText = liveFocusLost ? fullText : liveInsertedText
+            endState = .error("Live transcription failed: \(failure.localizedDescription)")
+        } else if let insertionFailure {
+            savedText = liveInsertedText
+            endState = .error("Live insertion failed: \(insertionFailure.localizedDescription)")
+        } else {
+            savedText = fullText
+            endState = .idle
+            if liveFocusLost {
+                notice = "Live insertion paused: another app came to the front or the clipboard changed. The full text was saved to history."
+            }
+        }
+        // Recorded before the wait below, during which a new dictation may
+        // supersede this one. Clearing `liveLoopTask` marks it as recorded.
+        if !savedText.isEmpty {
+            recordHistory(
+                text: savedText,
+                durationSeconds: recording.durationSeconds,
+                engineIdentifier: engineIdentifier,
+                isIncomplete: endState != .idle || liveFocusLost
+            )
+        }
+        liveLoopTask = nil
+
         // Await the restore grace delay so the final paste is consumed first.
         await insertion.finishAndWait()
         if liveInsertionSession === insertion {
             liveInsertionSession = nil
         }
         guard !Task.isCancelled, pipelineGeneration == generation else { return }
-        liveLoopTask = nil
 
-        if let failure {
-            // Stream died: record what landed in the document (or the full
-            // known transcript when insertion had already paused), flagged.
-            let recordText = liveFocusLost ? fullText : liveInsertedText
-            lastTranscribedText = recordText
-            if !recordText.isEmpty {
-                recordHistory(
-                    text: recordText,
-                    durationSeconds: recording.durationSeconds,
-                    engineIdentifier: engineIdentifier,
-                    isIncomplete: true
-                )
-            }
-            resetLivePreview()
-            applyPendingEngine()
-            pipelineTask = nil
-            state = .error("Live transcription failed: \(failure.localizedDescription)")
-            return
-        }
-
-        if let insertionFailure {
-            lastTranscribedText = liveInsertedText
-            if !liveInsertedText.isEmpty {
-                recordHistory(
-                    text: liveInsertedText,
-                    durationSeconds: recording.durationSeconds,
-                    engineIdentifier: engineIdentifier,
-                    isIncomplete: true
-                )
-            }
-            resetLivePreview()
-            applyPendingEngine()
-            pipelineTask = nil
-            state = .error("Live insertion failed: \(insertionFailure.localizedDescription)")
-            return
-        }
-
-        if liveFocusLost {
-            lastTranscribedText = fullText
-            if !fullText.isEmpty {
-                recordHistory(
-                    text: fullText,
-                    durationSeconds: recording.durationSeconds,
-                    engineIdentifier: engineIdentifier,
-                    isIncomplete: true
-                )
-            }
-            onErrorNotification?(
-                "Live insertion paused: another app came to the front or the clipboard changed. The full text was saved to history."
-            )
-            resetLivePreview()
-            applyPendingEngine()
-            pipelineTask = nil
-            state = .idle
-            return
-        }
-
-        lastTranscribedText = fullText
-        if !fullText.isEmpty {
-            recordHistory(
-                text: fullText,
-                durationSeconds: recording.durationSeconds,
-                engineIdentifier: engineIdentifier,
-                isIncomplete: false
-            )
-        }
+        lastTranscribedText = savedText
+        if let notice { onErrorNotification?(notice) }
         resetLivePreview()
-        applyPendingEngine()
         pipelineTask = nil
-        state = .idle
+        state = endState
     }
 
     @discardableResult
@@ -823,6 +837,7 @@ public final class DictationCoordinator: ObservableObject {
     }
 
     private func playFeedbackSound(named name: String) {
+        guard feedbackSoundsEnabled else { return }
         if let sound = NSSound(named: NSSound.Name(name)), sound.play() {
             return
         }

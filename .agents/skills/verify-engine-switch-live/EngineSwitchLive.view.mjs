@@ -1,51 +1,34 @@
-export const title = "DictationCoordinator setEngine(_:) Mid-Live-Insertion";
+export const title = "DictationCoordinator pipeline: supersede and engine switch";
 
-export const colors = {
-  idle: "blue",
-  recording: "teal",
-  switched: "yellow",
-  duplicate: "orange",
-};
+export const colors = { idle: "blue", recording: "teal", finishing: "yellow", broken: "orange" };
+
+const list = (x) => (Array.isArray(x) ? x : Object.values(x || {}));
+const owned = (v) => list(v.tasks).some((t) => t.gen === v.gen);
 
 export const state = (v) => {
-  if (v.duplicatePaste) return "Done (full batch pasted over live text)";
-  if (v.coordState === "idle") return "Idle";
-  if (v.coordState === "done") return "Done (delivered once)";
-  if (v.coordState === "transcribing") {
-    return v.liveActive ? "Finishing live insertion" : "Batch transcribing full recording";
-  }
-  if (v.engineSwitched) {
-    return v.alreadyInserted
-      ? "Recording (engine switched, live text already pasted)"
-      : "Recording (engine switched, nothing pasted)";
-  }
-  return v.alreadyInserted ? "Recording (live delta pasted)" : "Recording (live loop active)";
+  if (v.staleDelivery) return "Superseded dictation delivered";
+  if (v.duplicatePaste) return "Same words pasted twice";
+  const waiting = v.pending !== 0 ? ", switch deferred" : "";
+  if (v.state === "idle") return `Idle${waiting}`;
+  if (v.state === "transcribing") return owned(v) ? `Finishing${waiting}` : "Stuck transcribing";
+  if (!v.loop) return `Recording (batch)${waiting}`;
+  return (v.inserted ? "Recording (live text pasted)" : "Recording (live)") + waiting;
 };
 
 export const group = (v) => {
-  if (v.duplicatePaste) return "duplicate";
-  if (v.coordState === "idle" || v.coordState === "done") return "idle";
-  if (v.engineSwitched) return "switched";
-  return "recording";
+  if (v.staleDelivery || v.duplicatePaste || (v.state === "transcribing" && !owned(v))) return "broken";
+  return v.state === "transcribing" ? "finishing" : v.state;
 };
 
-export const step = (action, from, to) => {
-  switch (action) {
-    case "StartLiveRecording":
-      return "start live dictation";
-    case "LiveInsertsDelta":
-      return "live loop pastes delta";
-    case "SwitchEngineDifferent":
-      return "setEngine(different provider)";
-    case "StopDictation":
-      return "stop dictation";
-    case "FinishLive":
-      return "finish live insertion";
-    case "FinishBatchFullRecording":
-      return "batch pastes full transcript";
-    case "Done":
-      return null;
-    default:
-      return action;
-  }
-};
+export const step = (action) =>
+  action === "Done"
+    ? null
+    : ({
+        StartDictation: "start dictation",
+        LiveInsertsDelta: "paste live delta",
+        SwitchEngine: "setEngine(other)",
+        StopDictation: "stop dictation",
+        AbortRecording: "abort (micro-tap or error)",
+        Finish: "finish task resumes",
+        FinishTask: "finish task resumes",
+      })[action] ?? action;

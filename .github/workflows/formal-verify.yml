@@ -7,10 +7,13 @@ on:
       - 'Sources/KansoCore/Injection/TextInjector.swift'
       - 'Sources/KansoCore/Audio/AudioRecorder.swift'
       - 'Sources/KansoCore/Engines/WhistleEngine.swift'
+      - 'Sources/KansoCore/Engines/PushEventLiveSession.swift'
       - 'Sources/KansoCore/Hotkey/EventTapManager.swift'
+      - 'Sources/KansoCore/Hotkey/HotkeyService.swift'
       - '.agents/skills/verify-*/**'
       - '.agents/skills/statechart/**'
       - 'scripts/verify-formal.sh'
+      - 'scripts/verify-formal-mutants.sh'
   workflow_dispatch:
 
 permissions:
@@ -24,3 +27,5 @@ jobs:
       - uses: jdx/mise-action@v2
       - name: Run TLA+ verification skills
         run: bash scripts/verify-formal.sh
+      - name: Prove the checks can fail
+        run: bash scripts/verify-formal-mutants.sh

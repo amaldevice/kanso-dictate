@@ -9,15 +9,16 @@ Checks whether Swift actor reentrancy allows `runtime.unloadModels()` to execute
 
 ## Properties checked
 
-1. **`StaleHandleNeverStopsNew`** — Calling `stopStreamSession(id:)` with an older stream ID never stops a newer active stream.
-   - *Status at sync commit:* **Holds** (`activeStreamID == id` guards `stopStreamSession`).
-2. **`NoUnloadDuringProcess`** — `runtime.unloadModels()` never runs concurrently with an in-flight `session.process(chunk:)`.
-   - *Harm if broken:* Concurrent native C++ access while models are unloading risks a crash or use-after-free.
-   - *Status at sync commit:* **Holds** (`unload()` calls `waitForActiveProcesses()` before stopping the stream or unloading models).
+Every one holds. Each safeguard is a `CONSTANT`; `mutants/<Safeguard>.<Property>.cfg` turns it off and `scripts/verify-formal-mutants.sh` requires TLC to find that property broken.
+
+1. **`NoConcurrentNativeAccess`**: at most one call is inside the native library, which keeps global state. Safeguard: `exclusively`. Broken before: actor reentrancy let `transcribe` overlap `process(chunk:)`, stream creation, and stop.
+2. **`NoNativeCallAfterUnload`**: nothing reaches native code after `unloadModels()`. Safeguard: a superseded `makeStreamSession` stops its stream inside its own exclusive section.
+3. **`StaleHandleNeverStopsNew`**: an old stream handle never stops a newer stream.
+4. **`NoStrandedWaiter`**: queued callers always have a running call that will release them.
 
 ## Coverage record
 
-- **Sync commit:** `b9ffeda`
+- **Sync commit:** the commit that last changed the model (`git log -1 --format=%h -- .agents/skills/verify-whistle-actor/WhistleActor.tla`); the model was matched to the Swift code in that same commit
 - **Covered file and functions:**
   - `Sources/KansoCore/Engines/WhistleEngine.swift`:
     - `WhistleTranscriptionActor.makeStreamSession(language:keywords:)`
@@ -28,7 +29,7 @@ Checks whether Swift actor reentrancy allows `runtime.unloadModels()` to execute
 ## Check if a change touches covered code
 
 ```sh
-git diff --name-only b9ffeda..HEAD -- Sources/KansoCore/Engines/WhistleEngine.swift
+git diff --name-only "$(git log -1 --format=%h -- .agents/skills/verify-whistle-actor/WhistleActor.tla)"..HEAD -- Sources/KansoCore/Engines/WhistleEngine.swift
 ```
 
 ## Run the check
@@ -42,5 +43,6 @@ Read every result with the `/statechart` skill, passing:
 
 ## Bounds and what is left out
 
-- Models 1 ready runtime, up to 2 stream sessions, 1 in-flight `processStreamChunk`, and 1 `unload`.
-- Does not model `initialize(config:)` download/coalescing or `transcribe(...)` reentrancy against `unload()`.
+- 1 loaded runtime, 2 stream creations, 2 process calls, 1 `transcribe`, 1 `unload`, 1 stop through a stale handle.
+- With the `Gate` mutant, `unload` also overlaps `process`; the old code drained process calls first, so only the other overlaps in that mutant were real.
+- Does not model `initialize(config:)` download/coalescing.
