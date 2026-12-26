@@ -119,6 +119,20 @@ public final class AudioRecorder: @unchecked Sendable {
         lock.withLock { _emittedChunkCount }
     }
 
+    /// Loudness of the last 100 ms of the recording, 0 (silence) to 1 (loud
+    /// speech). Read by UI on demand, so the audio thread does no extra work.
+    public var inputLevel: Float {
+        let recent = lock.withLock { () -> [Float] in
+            guard _state == .recording else { return [] }
+            return Array(accumulatedSamples.suffix(Int(targetSampleRate / 10)))
+        }
+        guard !recent.isEmpty else { return 0 }
+        let rms = (recent.reduce(0) { $0 + $1 * $1 } / Float(recent.count)).squareRoot()
+        guard rms > 0 else { return 0 }
+        // Map -50 dBFS (room noise) … -10 dBFS (loud speech) to 0…1.
+        return min(max((20 * log10(rms) + 50) / 40, 0), 1)
+    }
+
     /// Creates the per-session chunk stream consumed by live STT engines.
     /// Call before `startRecording()`; the stream finishes on stop (after
     /// flushing any partial chunk), so each dictation gets a fresh stream.

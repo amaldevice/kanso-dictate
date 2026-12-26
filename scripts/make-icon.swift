@@ -1,102 +1,68 @@
 #!/usr/bin/env swift
 // Reproducible app-icon pipeline for Kanso Dictate.
 //
-//   swift scripts/make-icon.swift docs/assets/kanso-dictate-icon-simplified.png \
-//        Sources/KansoDictate/Resources/AppIcon.icns
+//   swift scripts/make-icon.swift docs/assets/app-icon-1024.png \
+//        docs/assets/app-icon-small.svg Sources/KansoDictate/Resources/AppIcon.icns
 //
-// The source art ships a soft glow that escapes past the rounded-square tile
-// to the canvas edge; macOS renders .icns art as-is, so the glow would show
-// as a smudge around the Dock icon. Alpha thresholding cannot separate it
-// (the glow is high-alpha near the tile border), so this script applies a
-// geometric mask: an analytic rounded-rect coverage test measured from the
-// tile's own corner curve (~118px radius on a 1024 canvas), then emits the
-// full iconset and packs it with iconutil.
+// The large art (3D render) fills the slots from 128 px up; the small, flat
+// art fills those of 64 px and below, where 3D shading is unreadable. Both
+// must be square and transparent around an 824/1024 rounded tile, because
+// macOS shows .icns art as it is.
 
 import AppKit
 import Foundation
 
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data("error: \(message)\n".utf8))
+    exit(1)
+}
+
 let args = CommandLine.arguments
-guard args.count == 3 else {
-    print("usage: swift scripts/make-icon.swift <source-1024.png> <output.icns>")
+guard args.count == 4 else {
+    print("usage: swift scripts/make-icon.swift <large.png|svg> <small.png|svg> <output.icns>")
     exit(64)
 }
-let srcPath = args[1]
-let outPath = args[2]
 
-guard let img = NSImage(contentsOfFile: srcPath),
-      let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-    print("error: cannot load \(srcPath)")
-    exit(1)
+func load(_ path: String) -> NSImage {
+    guard let image = NSImage(contentsOfFile: path) else { fail("cannot load \(path)") }
+    guard image.size.width == image.size.height else { fail("\(path) must be square, got \(image.size)") }
+    return image
 }
-let w = cg.width, h = cg.height
-guard w == h else {
-    print("error: source must be square, got \(w)x\(h)")
-    exit(1)
-}
+let large = load(args[1])
+let small = load(args[2])
+let outPath = args[3]
 
-guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-                          space: CGColorSpaceCreateDeviceRGB(),
-                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
-    print("error: context")
-    exit(1)
-}
-ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
-guard let buf = ctx.data?.bindMemory(to: UInt8.self, capacity: w * h * 4) else {
-    print("error: buffer")
-    exit(1)
+func writePNG(_ image: NSImage, _ path: String, _ size: Int) throws {
+    guard let context = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { fail("context") }
+    context.interpolationQuality = .high
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+    image.draw(in: NSRect(x: 0, y: 0, width: size, height: size))
+    NSGraphicsContext.current = nil
+    guard let cgImage = context.makeImage(),
+          let png = NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:])
+    else { fail("cannot encode \(path)") }
+    try png.write(to: URL(fileURLWithPath: path))
 }
 
-// Tile geometry on a 1024 canvas; scale proportionally for other sizes.
-let scale = Double(w) / 1024
-let inset = 4.0 * scale
-let cornerRadius = 118.0 * scale
-let half = Double(w) / 2 - inset
-func coverage(_ xf: Double, _ yf: Double) -> Double {
-    let dx = abs(xf - Double(w) / 2) - (half - cornerRadius)
-    let dy = abs(yf - Double(h) / 2) - (half - cornerRadius)
-    let ax = max(dx, 0), ay = max(dy, 0)
-    // Signed distance to the rounded-rect border (negative inside).
-    let sd = sqrt(ax * ax + ay * ay) - cornerRadius + min(max(dx, dy), 0)
-    return min(max(0.5 - sd / (1.5 * scale), 0), 1)
-}
+let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("kanso-icon-\(UUID().uuidString)")
+let iconset = tmp.appendingPathComponent("AppIcon.iconset")
+try FileManager.default.createDirectory(at: iconset, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: tmp) }
 
-for y in 0..<h {
-    for x in 0..<w {
-        let i = (y * w + x) * 4
-        let a = Double(buf[i + 3]) / 255
-        let newA = a * coverage(Double(x) + 0.5, Double(y) + 0.5)
-        let ratio = a > 0.001 ? newA / a : 0
-        for c in 0..<3 { buf[i + c] = UInt8(min(Double(buf[i + c]) * ratio, 255)) }
-        buf[i + 3] = UInt8(newA * 255)
+for points in [16, 32, 128, 256, 512] {
+    for scale in [1, 2] {
+        let pixels = points * scale
+        let name = "icon_\(points)x\(points)\(scale == 2 ? "@2x" : "").png"
+        try writePNG(pixels <= 64 ? small : large, iconset.appendingPathComponent(name).path, pixels)
     }
 }
-guard let masked = ctx.makeImage() else { exit(1) }
 
-func writePNG(_ path: String, _ size: Int) {
-    let c = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
-                      space: CGColorSpaceCreateDeviceRGB(),
-                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-    c.interpolationQuality = .high
-    c.draw(masked, in: CGRect(x: 0, y: 0, width: size, height: size))
-    let rep = NSBitmapImageRep(cgImage: c.makeImage()!)
-    try! rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
-}
-
-let tmp = (NSTemporaryDirectory() as NSString).appendingPathComponent("kanso-iconset")
-let iconset = tmp + "/AppIcon.iconset"
-try? FileManager.default.removeItem(atPath: tmp)
-try! FileManager.default.createDirectory(atPath: iconset, withIntermediateDirectories: true)
-let sizes: [(String, Int)] = [
-    ("icon_16x16.png", 16), ("icon_16x16@2x.png", 32), ("icon_32x32.png", 32), ("icon_32x32@2x.png", 64),
-    ("icon_128x128.png", 128), ("icon_128x128@2x.png", 256), ("icon_256x256.png", 256),
-    ("icon_256x256@2x.png", 512), ("icon_512x512.png", 512), ("icon_512x512@2x.png", 1024),
-]
-for s in sizes { writePNG("\(iconset)/\(s.0)", s.1) }
-
-let proc = Process()
-proc.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
-proc.arguments = ["-c", "icns", "-o", outPath, iconset]
-try! proc.run()
-proc.waitUntilExit()
-guard proc.terminationStatus == 0 else { print("error: iconutil failed"); exit(1) }
+let iconutil = Process()
+iconutil.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
+iconutil.arguments = ["-c", "icns", "-o", outPath, iconset.path]
+try iconutil.run()
+iconutil.waitUntilExit()
+guard iconutil.terminationStatus == 0 else { fail("iconutil failed") }
 print("wrote \(outPath)")

@@ -20,3 +20,11 @@ public protocol ChunkedAudioRecordingService: AudioRecordingService {
 }
 
 extension AudioRecorder: ChunkedAudioRecordingService {}
+
+/// Optional recording capability for UI that reacts to the speaker's voice.
+public protocol AudioLevelProviding: Sendable {
+    /// Current loudness, 0 (silence or not recording) to 1 (loud speech).
+    var inputLevel: Float { get }
+}
+
+extension AudioRecorder: AudioLevelProviding {}
