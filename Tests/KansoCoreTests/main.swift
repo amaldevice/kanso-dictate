@@ -685,6 +685,35 @@ func testDynamicEngineSwitching() async {
         assertionFailure("Expected WhistleEngine from whistle preferences")
     }
 
+    // Unknown whistle variant ID falls back safely to default original Whistle.
+    testDefaults.set("nonexistent-variant", forKey: DictationCoordinator.whistleModelVariantDefaultsKey)
+    coordinator.configureEngineFromPreferences(defaults: testDefaults)
+    assert(coordinator.activeEngine.identifier == "whistle.cactus")
+    assert(coordinator.activeEngine.displayName == "Local Whistle (16.9 MB)")
+
+    // ARBO Indonesian variant preserves "id", drops "de", and forwards keywords.
+    testDefaults.set(WhistleModelVariant.whistleID.id, forKey: DictationCoordinator.whistleModelVariantDefaultsKey)
+    testDefaults.set("id", forKey: "whistle_language")
+    testDefaults.set("Kanso\nJakarta", forKey: "whistle_keywords")
+    coordinator.configureEngineFromPreferences(defaults: testDefaults)
+    assert(coordinator.activeEngine.identifier == "whistle.cactus.whistle-id")
+    assert(coordinator.activeEngine.displayName == "Local Whistle Indonesian (ARBO) (29.35 MB)")
+    if let whistleEngine = coordinator.activeEngine as? WhistleEngine {
+        assert(whistleEngine.config.variant == .whistleID)
+        assert(whistleEngine.config.language == "id", "ARBO Indonesian variant must keep 'id'")
+        assert(whistleEngine.config.keywords == ["Kanso", "Jakarta"])
+    } else {
+        assertionFailure("Expected WhistleEngine for ARBO Indonesian variant")
+    }
+
+    testDefaults.set("de", forKey: "whistle_language")
+    coordinator.configureEngineFromPreferences(defaults: testDefaults)
+    if let whistleEngine = coordinator.activeEngine as? WhistleEngine {
+        assert(whistleEngine.config.language == nil, "Unsupported 'de' on ARBO Indonesian must degrade to auto-detect")
+    } else {
+        assertionFailure("Expected WhistleEngine for ARBO Indonesian variant")
+    }
+
     testDefaults.removePersistentDomain(forName: suiteName)
 }
 

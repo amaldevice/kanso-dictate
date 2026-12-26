@@ -11,17 +11,22 @@ Checks whether Swift actor reentrancy allows `runtime.unloadModels()` to execute
 
 Every one holds. Each safeguard is a `CONSTANT`; `mutants/<Safeguard>.<Property>.cfg` turns it off and `scripts/verify-formal-mutants.sh` requires TLC to find that property broken.
 
-1. **`NoConcurrentNativeAccess`**: at most one call is inside the native library, which keeps global state. Safeguard: `exclusively`. Broken before: actor reentrancy let `transcribe` overlap `process(chunk:)`, stream creation, and stop.
-2. **`NoNativeCallAfterUnload`**: nothing reaches native code after `unloadModels()`. Safeguard: a superseded `makeStreamSession` stops its stream inside its own exclusive section.
-3. **`StaleHandleNeverStopsNew`**: an old stream handle never stops a newer stream.
-4. **`NoStrandedWaiter`**: queued callers always have a running call that will release them.
+1. **`NoConcurrentNativeAccess`**: at most one call is inside the native library, which keeps global state. Safeguards: `exclusively`, and `beginLoad` swapping the runtime inside it. Broken before: actor reentrancy let `transcribe` overlap `process(chunk:)`, stream creation, and stop.
+2. **`NoNativeCallAfterUnload`**: no call runs on a runtime after its `unloadModels()`, including across a variant switch. Safeguard: a superseded `makeStreamSession` stops its stream inside its own exclusive section.
+3. **`ReadyRuntimeIsLoaded`**: the runtime in `.ready` was never unloaded.
+4. **`StaleHandleNeverStopsNew`**: an old stream handle never stops a newer stream.
+5. **`NoStrandedWaiter`**: queued callers always have a running call that will release them.
 
 ## Coverage record
 
 - **Sync commit:** the commit that last changed the model (`git log -1 --format=%h -- .agents/skills/verify-whistle-actor/WhistleActor.tla`); the model was matched to the Swift code in that same commit
 - **Covered file and functions:**
   - `Sources/KansoCore/Engines/WhistleEngine.swift`:
-    - `WhistleTranscriptionActor.makeStreamSession(language:keywords:)`
+    - `WhistleTranscriptionActor.initialize(config:)`
+    - `WhistleTranscriptionActor.beginLoad(config:replacing:)`
+    - `WhistleTranscriptionActor.ensureRuntime(for:)`
+    - `WhistleTranscriptionActor.transcribe(audioSamples:language:keywords:config:)`
+    - `WhistleTranscriptionActor.makeStreamSession(language:keywords:config:)`
     - `WhistleTranscriptionActor.processStreamChunk(id:chunk:)`
     - `WhistleTranscriptionActor.stopStreamSession(id:)`
     - `WhistleTranscriptionActor.unload()`
@@ -43,6 +48,6 @@ Read every result with the `/statechart` skill, passing:
 
 ## Bounds and what is left out
 
-- 1 loaded runtime, 2 stream creations, 2 process calls, 1 `transcribe`, 1 `unload`, 1 stop through a stale handle.
+- 2 runtimes (one load or variant switch, also cancelled by `unload`), 2 stream creations, 2 process calls, 1 `transcribe`, 1 `unload`, 1 stop through a stale handle.
 - With the `Gate` mutant, `unload` also overlaps `process`; the old code drained process calls first, so only the other overlaps in that mutant were real.
-- Does not model `initialize(config:)` download/coalescing.
+- Does not model `initialize(config:)` coalescing, a failing load, or a second variant switch.

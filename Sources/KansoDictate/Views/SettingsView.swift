@@ -29,6 +29,7 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var revaiModel: String
     @Published public var elevenlabsApiKey: String
     @Published public var elevenlabsModel: String
+    @Published public var whistleModelVariant: String
     @Published public var whistleLanguage: String
     @Published public var whistleKeywords: String
     @Published public var liveInsertionEnabled: Bool
@@ -71,6 +72,9 @@ public final class SettingsViewModel: ObservableObject {
         self.revaiModel = UserDefaults.standard.string(forKey: "revai_model") ?? RevAISTTConfig.defaultModel
         self.elevenlabsApiKey = UserDefaults.standard.string(forKey: "elevenlabs_api_key") ?? ""
         self.elevenlabsModel = UserDefaults.standard.string(forKey: "elevenlabs_model") ?? ElevenLabsSTTConfig.defaultModel
+        self.whistleModelVariant = WhistleModelVariant.variant(
+            forID: UserDefaults.standard.string(forKey: DictationCoordinator.whistleModelVariantDefaultsKey)
+        ).id
         self.whistleLanguage = UserDefaults.standard.string(forKey: "whistle_language") ?? ""
         self.whistleKeywords = UserDefaults.standard.string(forKey: "whistle_keywords") ?? ""
         self.liveInsertionEnabled = DictationCoordinator.resolvedLiveInsertionEnabled()
@@ -78,10 +82,18 @@ public final class SettingsViewModel: ObservableObject {
 
     @Published public var whistleModelStatusText: String = "Checking model…"
     @Published public var whistleModelStatus: WhistleModelDownloader.ModelStatus?
-    @Published public var whistleIsDownloading: Bool = false
+    @Published private(set) var whistleDownloadingVariantID: String?
+
+    public var selectedWhistleVariant: WhistleModelVariant {
+        WhistleModelVariant.variant(forID: whistleModelVariant)
+    }
+
+    public var isDownloadingSelectedWhistleVariant: Bool {
+        whistleDownloadingVariantID == selectedWhistleVariant.id
+    }
 
     public var whistleDownloadButtonTitle: String {
-        if whistleIsDownloading { return "Downloading…" }
+        if isDownloadingSelectedWhistleVariant { return "Downloading…" }
         return whistleModelStatus == .ready ? "Model Downloaded" : "Download Model Now"
     }
 
@@ -119,32 +131,43 @@ public final class SettingsViewModel: ObservableObject {
         return "Mode: Batch — \(modelName) via the transcriptions endpoint, exactly as before; no live preview. Turn on Voxtral Realtime to stream live with \(MistralRealtimeSTTEngine.defaultRealtimeModel) instead."
     }
 
-    /// Refreshes Whistle model status by verifying the on-disk file's hash —
-    /// a merely present-but-corrupt file reports as invalid, not ready.
+    /// Refreshes Whistle model status for the currently selected variant by
+    /// verifying the on-disk file's hash — a merely present-but-corrupt file
+    /// reports as invalid, not ready. Stale responses from an earlier variant
+    /// are ignored so switching variants never shows the wrong status.
     public func refreshWhistleModelStatus() async {
+        let variant = selectedWhistleVariant
+        whistleModelStatus = nil
+        whistleModelStatusText = "Checking \(variant.displayName)…"
         let status = await Task.detached {
-            WhistleModelDownloader.modelStatus(config: WhistleConfig())
+            WhistleModelDownloader.modelStatus(config: WhistleConfig(variant: variant))
         }.value
+        guard selectedWhistleVariant.id == variant.id else { return }
         whistleModelStatus = status
         switch status {
         case .ready:
-            whistleModelStatusText = "Model downloaded and verified (16.9 MB, on this Mac)."
+            whistleModelStatusText = "Model downloaded and verified (\(variant.approximateSize), on this Mac)."
         case .missing:
-            whistleModelStatusText = "Model not downloaded yet — it downloads once (16.9 MB) on your first Whistle dictation, or use the button below."
+            whistleModelStatusText = "Model not downloaded yet — it downloads once (\(variant.approximateSize)) on your first Whistle dictation, or use the button below."
         case .invalid:
             whistleModelStatusText = "Model file is corrupt — download again to repair it."
         }
     }
 
     public func downloadWhistleModel() async {
-        guard !whistleIsDownloading else { return }
-        whistleIsDownloading = true
-        whistleModelStatusText = "Downloading model (16.9 MB)…"
-        defer { whistleIsDownloading = false }
+        guard whistleDownloadingVariantID == nil else { return }
+        let variant = selectedWhistleVariant
+        whistleDownloadingVariantID = variant.id
+        whistleModelStatusText = "Downloading \(variant.displayName) (\(variant.approximateSize))…"
+        defer {
+            whistleDownloadingVariantID = nil
+        }
         do {
-            _ = try await WhistleModelDownloader.ensureModelDownloaded(config: WhistleConfig())
+            _ = try await WhistleModelDownloader.ensureModelDownloaded(config: WhistleConfig(variant: variant))
+            guard selectedWhistleVariant.id == variant.id else { return }
             await refreshWhistleModelStatus()
         } catch {
+            guard selectedWhistleVariant.id == variant.id else { return }
             whistleModelStatusText = "Download failed: \(error.localizedDescription) Tap Download to retry."
         }
     }
@@ -174,6 +197,7 @@ public final class SettingsViewModel: ObservableObject {
         UserDefaults.standard.set(revaiModel, forKey: "revai_model")
         UserDefaults.standard.set(elevenlabsApiKey, forKey: "elevenlabs_api_key")
         UserDefaults.standard.set(elevenlabsModel, forKey: "elevenlabs_model")
+        UserDefaults.standard.set(whistleModelVariant, forKey: DictationCoordinator.whistleModelVariantDefaultsKey)
         UserDefaults.standard.set(whistleLanguage, forKey: "whistle_language")
         UserDefaults.standard.set(whistleKeywords, forKey: "whistle_keywords")
         UserDefaults.standard.set(liveInsertionEnabled, forKey: DictationCoordinator.liveInsertionEnabledDefaultsKey)
@@ -241,7 +265,7 @@ public struct SettingsView: View {
                     Picker("Provider:", selection: $viewModel.providerMode) {
                         Text("Remote (OpenAI-Compatible)").tag(STTProviderMode.remote)
                         Text("Local (WhisperKit CoreML)").tag(STTProviderMode.local)
-                        Text("Whistle (Local, 16.9 MB)").tag(STTProviderMode.whistle)
+                        Text("Whistle (Local)").tag(STTProviderMode.whistle)
                         Divider()
                         Text("Gemini (Free Tier)").tag(STTProviderMode.gemini)
                         Text("Deepgram (Free Tier)").tag(STTProviderMode.deepgram)
@@ -419,16 +443,27 @@ public struct SettingsView: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else if viewModel.providerMode == .whistle {
+                    let selectedVariant = viewModel.selectedWhistleVariant
+                    Picker("Model Variant:", selection: $viewModel.whistleModelVariant) {
+                        ForEach(WhistleModelVariant.allCases) { variant in
+                            Text("\(variant.displayName) (\(variant.approximateSize))").tag(variant.id)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .onChange(of: viewModel.whistleModelVariant) { viewModel.save() }
+
                     VStack(alignment: .leading, spacing: 6) {
                         Text(viewModel.whistleModelStatusText)
                             .font(.caption)
                             .foregroundColor(.secondary)
-                            .task { await viewModel.refreshWhistleModelStatus() }
+                            .task(id: viewModel.whistleModelVariant) {
+                                await viewModel.refreshWhistleModelStatus()
+                            }
 
                         Button(viewModel.whistleDownloadButtonTitle) {
                             Task { await viewModel.downloadWhistleModel() }
                         }
-                        .disabled(viewModel.whistleIsDownloading || viewModel.whistleModelStatus == .ready)
+                        .disabled(viewModel.isDownloadingSelectedWhistleVariant || viewModel.whistleModelStatus == .ready)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -448,7 +483,7 @@ public struct SettingsView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Text("Runs 100% locally on-device using the Whistle speech model (16.9 MB, CPU). Supports English, German, French, Spanish, Italian, Dutch and Polish only — other languages need WhisperKit or a remote provider.")
+                    Text("Runs 100% locally on-device using \(selectedVariant.displayName) (\(selectedVariant.approximateSize), CPU). Supported languages: \(selectedVariant.supportedLanguages.joined(separator: ", ")). Unsupported language overrides fall back to auto-detect.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else {

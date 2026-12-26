@@ -381,14 +381,55 @@ private func coordinatorAndActorRegressions() async {
         // when unload() ran was stopped after the models were gone.
         try require(runtime.callsAfterUnload.value == 0, "native call after unloadModels() for ops \(ops)")
     }
+
+    await Properties.check("Whistle variant switches never overlap native calls or leak a runtime", cases: 40) { g in
+        let active = LockedBox(0)
+        let maxConcurrent = LockedBox(0)
+        let runtimes = LockedBox<[ExclusiveAccessRuntime]>([])
+        let actor = WhistleTranscriptionActor { _ in
+            let runtime = ExclusiveAccessRuntime(active: active, maxConcurrent: maxConcurrent)
+            await runtime.native()
+            runtimes.withLock { $0.append(runtime) }
+            return runtime
+        }
+        let ops = (0..<g.int(2...8)).map { _ in (kind: g.int(0...4), variant: g.pick(WhistleModelVariant.allCases)) }
+        await withTaskGroup(of: Void.self) { group in
+            for op in ops {
+                let config = WhistleConfig(variant: op.variant)
+                group.addTask {
+                    switch op.kind {
+                    case 0, 1: _ = try? await actor.transcribe(audioSamples: [0.1], language: nil, keywords: [], config: config)
+                    case 2, 3:
+                        guard let session = try? await actor.makeStreamSession(language: nil, keywords: [], config: config) else { return }
+                        _ = try? await session.process(chunk: [0.1])
+                        _ = try? await session.stop()
+                    default: await actor.unload()
+                    }
+                }
+            }
+        }
+        await actor.unload()
+        let trace = ops.map { "\($0.kind):\($0.variant.id)" }
+        try require(maxConcurrent.value <= 1, "\(maxConcurrent.value) native calls ran at once for ops \(trace)")
+        try require(runtimes.value.allSatisfy { $0.callsAfterUnload.value == 0 }, "native call after unloadModels() for ops \(trace)")
+        try require(runtimes.value.allSatisfy(\.isUnloaded), "a replaced runtime was never unloaded for ops \(trace)")
+    }
 }
 
 /// Whistle runtime that records how many native calls overlap.
 final class ExclusiveAccessRuntime: WhistleRuntime, @unchecked Sendable {
-    let maxConcurrent = LockedBox(0)
+    let maxConcurrent: LockedBox<Int>
     let callsAfterUnload = LockedBox(0)
-    private let active = LockedBox(0)
+    private let active: LockedBox<Int>
     private let unloaded = LockedBox(false)
+
+    /// Pass the same boxes to several runtimes to count overlap across them.
+    init(active: LockedBox<Int> = LockedBox(0), maxConcurrent: LockedBox<Int> = LockedBox(0)) {
+        self.active = active
+        self.maxConcurrent = maxConcurrent
+    }
+
+    var isUnloaded: Bool { unloaded.value }
 
     fileprivate func native() async {
         if unloaded.value { callsAfterUnload.withLock { $0 += 1 } }
