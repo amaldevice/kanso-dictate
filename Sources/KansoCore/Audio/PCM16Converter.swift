@@ -4,7 +4,8 @@ import Foundation
 /// little-endian PCM16, plus parameterized frame subdivision for
 /// providers that want smaller frames than the ~1 second recorder chunk.
 ///
-/// Clamping follows the `WAVWriter` precedent: clamp to [-1, 1] *before*
+/// The one Float-to-PCM16 encoder (`WAVWriter` uses it too, so live and
+/// batch audio are identical): clamp to [-1, 1] *before*
 /// the `Int16` cast with a 32767 scale, so full-scale and over-range
 /// values clip instead of wrapping (Swift traps on out-of-range
 /// float-to-int conversion). NaN becomes silence.

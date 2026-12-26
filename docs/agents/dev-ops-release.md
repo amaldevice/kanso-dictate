@@ -6,7 +6,7 @@ Operational workflow and unwritten conventions for developing, verifying, and re
 
 1. Branch from `main` using `feat/<topic>`, `fix/<topic>`, `docs/<topic>`, or `chore/<topic>`, and use Conventional Commits (`<type>(<scope>): <summary>` — see `CONTRIBUTING.md`).
 2. Enable local hooks once (`git config core.hooksPath .githooks`) so `pre-commit` (`scripts/ci/verify-local.sh`) and `pre-push` (`swift build --build-tests` + `swift run KansoCoreTests`) gate pushes automatically.
-3. Run `swift run KansoCoreTests` for logic changes. For Settings UI layout changes, verify with `.build/debug/KansoDictate --screenshot-settings <out.png> [width] [height]` (`SettingsView` lives in the `KansoDictate` executable target, outside `KansoCoreTests`).
+3. Run `swift run KansoCoreTests` for logic changes. The run includes property tests (`KANSO_PROPERTY_SEED=<n>` explores other cases; a failure prints its seed). To split a run into parallel processes use `--properties [group…]`, `--suites [name…]`, and `--skip-suites --skip-properties` for the rest. For Settings UI layout changes, verify with `.build/debug/KansoDictate --screenshot-settings <out.png> [width] [height]` (`SettingsView` lives in the `KansoDictate` executable target, outside `KansoCoreTests`).
 4. Open a PR targeting `main` and land it with a **merge commit** (`gh pr merge <n> --merge --delete-branch`).
 
 **Done when:** `CI/build-and-test` is green, the PR is merged into `main`, local `main` is fast-forwarded, and the feature branch is deleted.

@@ -15,6 +15,8 @@ export const state = (v) => {
     return queueLen > 0 ? "Stopped (observer callbacks pending)" : "Stopped";
   }
   if (v.lifecycle === "starting") return "Starting";
+  if (!v.tapEnabled) return v.keyState === "pressed" ? "Tap disabled (key pressed)" : "Tap disabled";
+  if (v.keyState === "pressed" && v.physicalKey === "up") return "Stuck key";
   return v.keyState === "pressed" ? "Running (key pressed)" : "Running";
 };
 
@@ -37,6 +39,10 @@ export const step = (action, from, to) => {
       return "key down";
     case "KeyUp":
       return "key up";
+    case "TapDisabled":
+      return "macOS disables tap";
+    case "Reenable":
+      return "processTapDisabled()";
     case "DeliverNextObs":
       return `observer(.${to.lastObserved}) fires`;
     case "Done":

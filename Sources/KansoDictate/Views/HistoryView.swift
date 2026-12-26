@@ -21,6 +21,9 @@ public struct HistoryView: View {
                 Spacer()
                 if !records.isEmpty {
                     Button("Clear All") {
+                        // The store is not observable; without this the
+                        // cleared list stays on screen.
+                        coordinator.objectWillChange.send()
                         coordinator.historyStore.clear()
                     }
                     .buttonStyle(.bordered)
@@ -39,7 +42,7 @@ public struct HistoryView: View {
                     Text("No dictations yet")
                         .font(.body)
                         .foregroundColor(.secondary)
-                    Text("Hold Right Option to dictate into any text box.")
+                    Text("\(PTTTriggerKey.load().shortHint) to dictate into any text box.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }

@@ -13,7 +13,7 @@ public final class WindowManager: ObservableObject {
         self.coordinator = coordinator
     }
     public func openHistory(coordinator: DictationCoordinator) {
-        if let window = historyWindow, window.isVisible {
+        if let window = historyWindow, window.isVisible || window.isMiniaturized {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
@@ -37,7 +37,7 @@ public final class WindowManager: ObservableObject {
 
     public func openSettings(coordinator: DictationCoordinator? = nil) {
         let activeCoordinator = coordinator ?? self.coordinator
-        if let window = settingsWindow, window.isVisible {
+        if let window = settingsWindow, window.isVisible || window.isMiniaturized {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
@@ -102,7 +102,7 @@ public struct KansoDictateApp: App {
         // First-run: request mic + Accessibility together so Option hotkey works immediately after grant.
         PermissionOnboarding.requestIfNeeded()
 
-        // Setup Option Push-To-Talk (either Left or Right Option).
+        // Set up Push-To-Talk on the configured Option key (`PTTTriggerKey`).
         // HotkeyService is a StateObject so the tap survives App value recreations.
         let hotkeyServiceInstance = HotkeyService()
         hotkeyServiceInstance.attach(coordinator: coordinatorInstance)
