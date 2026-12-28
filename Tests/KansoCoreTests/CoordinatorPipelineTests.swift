@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import AppKit
 import KansoCore
@@ -479,14 +480,21 @@ private func testRecordingDurationCapStopsSessionWithWarning() async {
     defer { cleanup() }
     coordinator.maxRecordingDuration = 0.3
 
+    // Record the state when the warning publishes: polling for it can resume
+    // after the short warning window has already elapsed on a loaded machine.
+    var stateAtWarning: DictationState?
+    let warning = coordinator.$liveSessionNearLimit.filter { $0 }.sink { _ in
+        stateAtWarning = coordinator.state
+    }
+    defer { warning.cancel() }
+
     coordinator.startDictation()
     assert(coordinator.state == .recording)
     assert(!coordinator.liveSessionNearLimit, "Warning must not fire immediately")
 
     // Warning fires before the cap ends the session.
-    await pollUntil { coordinator.liveSessionNearLimit }
-    assert(coordinator.liveSessionNearLimit, "Near-limit warning must publish before the cap")
-    assert(coordinator.state == .recording, "Session continues during the warning window")
+    await pollUntil { stateAtWarning != nil }
+    assert(stateAtWarning == .recording, "Near-limit warning must publish while still recording, got \(String(describing: stateAtWarning))")
 
     // Cap ends the session exactly like a release (batch transcribe runs).
     await engine.waitForCall(count: 1)

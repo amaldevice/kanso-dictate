@@ -207,7 +207,7 @@ private func testCoordinatorConfigureReadsMigratedPreference() async {
         historyURLs.append(historyURL)
         return DictationCoordinator(
             recorder: PreferenceMockRecorder(),
-            injector: TextInjector(restoreDelayMs: 0),
+            injector: isolatedInjector(),
             historyStore: HistoryStore(fileURL: historyURL),
             activeEngine: engine
         )

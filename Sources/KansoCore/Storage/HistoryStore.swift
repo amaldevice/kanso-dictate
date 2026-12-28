@@ -85,9 +85,10 @@ public final class HistoryStore: @unchecked Sendable {
     private func load() {
         lock.lock()
         defer { lock.unlock() }
-        guard let data = try? Data(contentsOf: fileURL) else { return }
         do {
-            cachedRecords = try JSONDecoder().decode([HistoryRecord].self, from: data)
+            cachedRecords = try JSONDecoder().decode([HistoryRecord].self, from: Data(contentsOf: fileURL))
+        } catch CocoaError.fileReadNoSuchFile {
+            // First run: nothing saved yet.
         } catch {
             // The next save would replace the file: keep the unreadable
             // original beside it so the user's history stays recoverable.
