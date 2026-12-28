@@ -251,6 +251,24 @@ func pureInvariants() async {
         try require(HistoryStore(fileURL: url).records.map(\.text) == ["new"], "new record missing")
     }
 
+    // The same loss when the file cannot even be read, e.g. wrong permissions.
+    await Properties.check("a history file without read permission is kept, not overwritten", cases: 5) { g in
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("prop-denied-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let url = folder.appendingPathComponent("history.json")
+        HistoryStore(fileURL: url).addRecord(HistoryRecord(text: "precious\(g.int(0...99))", durationSeconds: 0, engineIdentifier: "e"))
+        let original = try Data(contentsOf: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+        HistoryStore(fileURL: url).addRecord(HistoryRecord(text: "new", durationSeconds: 0, engineIdentifier: "e"))
+        let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        for file in files {
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        }
+        try require(files.contains { (try? Data(contentsOf: $0)) == original }, "unreadable history was destroyed")
+        try require(HistoryStore(fileURL: url).records.map(\.text) == ["new"], "new record missing")
+    }
+
     // Counterexample found: re-enabling never re-read the keyboard, so a
     // release missed during the outage left the microphone recording.
     await Properties.check("a trigger released while the tap was disabled is noticed on re-enable", cases: 20) { g in
