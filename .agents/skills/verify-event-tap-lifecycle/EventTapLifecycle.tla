@@ -7,25 +7,32 @@
  *   - Sources/KansoCore/Hotkey/EventTapManager.swift
  *       startInternal(expectedWaitingGeneration:), stop(),
  *       runWorker(session:generation:), processFlagsChanged(keyCode:flags:),
- *       enqueueLifecycleLocked(_:), drainLifecycleQueue()
+ *       enqueueLifecycleLocked(_:), drainLifecycleQueue(),
+ *       processTapDisabled(), resyncModifierState()
  *
  * Bound: 1 start -> stop cycle (plus optional worker start), 1 key press.
  *)
 EXTENDS Naturals, Integers, Sequences
 
+CONSTANT ResyncOnReenable \* processTapDisabled() re-reads the keyboard
+
 VARIABLES
     lifecycle,         \* "stopped" | "starting" | "running"
     keyState,          \* "released" | "pressed"
+    physicalKey,       \* the real key: "up" | "down"
+    tapEnabled,        \* FALSE while macOS has disabled the tap (events are lost)
     startedOnce,       \* TRUE after start() was invoked
     stoppedOnce,       \* TRUE after stop() was invoked
     obsQueue,          \* FIFO queue of EventTapLifecycleState notifications
     lastObserved       \* Last state delivered to onLifecycleStateChange
 
-vars == <<lifecycle, keyState, startedOnce, stoppedOnce, obsQueue, lastObserved>>
+vars == <<lifecycle, keyState, physicalKey, tapEnabled, startedOnce, stoppedOnce, obsQueue, lastObserved>>
 
 Init ==
     /\ lifecycle = "stopped"
     /\ keyState = "released"
+    /\ physicalKey = "up"
+    /\ tapEnabled = TRUE
     /\ startedOnce = FALSE
     /\ stoppedOnce = FALSE
     /\ obsQueue = <<>>
@@ -37,13 +44,13 @@ Start ==
     /\ lifecycle' = "starting"
     /\ startedOnce' = TRUE
     /\ obsQueue' = Append(obsQueue, "starting")
-    /\ UNCHANGED <<keyState, stoppedOnce, lastObserved>>
+    /\ UNCHANGED <<keyState, physicalKey, tapEnabled, stoppedOnce, lastObserved>>
 
 RunWorker ==
     /\ lifecycle = "starting"
     /\ lifecycle' = "running"
     /\ obsQueue' = Append(obsQueue, "running")
-    /\ UNCHANGED <<keyState, startedOnce, stoppedOnce, lastObserved>>
+    /\ UNCHANGED <<keyState, physicalKey, tapEnabled, startedOnce, stoppedOnce, lastObserved>>
 
 Stop ==
     /\ lifecycle \in {"starting", "running"}
@@ -52,25 +59,40 @@ Stop ==
     /\ keyState' = "released"
     /\ stoppedOnce' = TRUE
     /\ obsQueue' = Append(obsQueue, "stopped")
-    /\ UNCHANGED <<startedOnce, lastObserved>>
+    /\ UNCHANGED <<physicalKey, tapEnabled, startedOnce, lastObserved>>
 
+\* Seen only while the tap is enabled and running.
 KeyDown ==
     /\ lifecycle = "running"
-    /\ keyState = "released"
-    /\ keyState' = "pressed"
-    /\ UNCHANGED <<lifecycle, startedOnce, stoppedOnce, obsQueue, lastObserved>>
+    /\ physicalKey = "up"
+    /\ physicalKey' = "down"
+    /\ keyState' = IF tapEnabled THEN "pressed" ELSE keyState
+    /\ UNCHANGED <<lifecycle, tapEnabled, startedOnce, stoppedOnce, obsQueue, lastObserved>>
 
 KeyUp ==
     /\ lifecycle = "running"
-    /\ keyState = "pressed"
-    /\ keyState' = "released"
-    /\ UNCHANGED <<lifecycle, startedOnce, stoppedOnce, obsQueue, lastObserved>>
+    /\ physicalKey = "down"
+    /\ physicalKey' = "up"
+    /\ keyState' = IF tapEnabled THEN "released" ELSE keyState
+    /\ UNCHANGED <<lifecycle, tapEnabled, startedOnce, stoppedOnce, obsQueue, lastObserved>>
+
+\* macOS disables a slow tap, then tells it so with one last event.
+TapDisabled ==
+    /\ lifecycle = "running" /\ tapEnabled
+    /\ tapEnabled' = FALSE
+    /\ UNCHANGED <<lifecycle, keyState, physicalKey, startedOnce, stoppedOnce, obsQueue, lastObserved>>
+
+Reenable ==
+    /\ lifecycle = "running" /\ ~tapEnabled
+    /\ tapEnabled' = TRUE
+    /\ keyState' = IF ResyncOnReenable /\ physicalKey = "up" THEN "released" ELSE keyState
+    /\ UNCHANGED <<lifecycle, physicalKey, startedOnce, stoppedOnce, obsQueue, lastObserved>>
 
 DeliverNextObs ==
     /\ obsQueue # <<>>
     /\ lastObserved' = Head(obsQueue)
     /\ obsQueue' = Tail(obsQueue)
-    /\ UNCHANGED <<lifecycle, keyState, startedOnce, stoppedOnce>>
+    /\ UNCHANGED <<lifecycle, keyState, physicalKey, tapEnabled, startedOnce, stoppedOnce>>
 
 Done ==
     /\ stoppedOnce = TRUE
@@ -83,6 +105,8 @@ Next ==
     \/ Stop
     \/ KeyDown
     \/ KeyUp
+    \/ TapDisabled
+    \/ Reenable
     \/ DeliverNextObs
     \/ Done
 
@@ -98,5 +122,10 @@ KeyReleasedWhenStopped ==
 (* Invariant 2: Once the FIFO observer queue drains, observer state matches lifecycle. *)
 ObserverMatchesLifecycleWhenQuiescent ==
     (obsQueue = <<>>) => lastObserved = lifecycle
+
+(* Invariant 3: a working tap never believes a released key is still held
+ * (in hold mode that would leave the microphone recording). *)
+NoMissedRelease ==
+    (lifecycle = "running" /\ tapEnabled /\ keyState = "pressed") => physicalKey = "down"
 
 =============================================================================

@@ -9,15 +9,16 @@ Checks whether switching to a different STT provider while live insertion is act
 
 ## Properties checked
 
-1. **`NoStaleGenerationDelivery`** — A cancelled live/batch task never delivers after `pipelineGeneration` increments.
-   - *Status at sync commit:* **Holds** (generation-guarded).
-2. **`NoDuplicatePasteAfterEngineSwitch`** — A single recording never pastes the same dictated words twice across a live → batch fallback.
-   - *Harm if broken:* User gets duplicated text pasted into their target document.
-   - *Status at sync commit:* **Holds** (`setEngine(_:)` defers the switch into `pendingEngine` when live insertion already pasted text, applying it once the live session finishes).
+Every one holds. Each safeguard is a `CONSTANT`; `mutants/<Safeguard>.<Property>.cfg` turns it off and `scripts/verify-formal-mutants.sh` requires TLC to find that property broken.
+
+1. **`NoStaleGenerationDelivery`**: a superseded dictation never delivers. Safeguard: generation checks in the finish tasks.
+2. **`NoDuplicatePasteAfterEngineSwitch`**: one recording never pastes the same words twice. Safeguard: `setEngine(_:)` defers once live text was pasted.
+3. **`NeverStrandedTranscribing`**: while transcribing, some task still owns leaving that state. Safeguard: `setEngine(_:)` defers once recording has stopped. Broken before: start, stop, switch provider left the app at "Transcribing" and lost the dictation.
+4. **`ChosenEngineActiveWhenIdle`**: a deferred switch is applied on every ending.
 
 ## Coverage record
 
-- **Sync commit:** `b9ffeda`
+- **Sync commit:** the commit that last changed the model (`git log -1 --format=%h -- .agents/skills/verify-engine-switch-live/EngineSwitchLive.tla`); the model was matched to the Swift code in that same commit
 - **Covered file and functions:**
   - `Sources/KansoCore/Coordinator/DictationCoordinator.swift`:
     - `setEngine(_:)`
@@ -30,7 +31,7 @@ Checks whether switching to a different STT provider while live insertion is act
 ## Check if a change touches covered code
 
 ```sh
-git diff --name-only b9ffeda..HEAD -- Sources/KansoCore/Coordinator/DictationCoordinator.swift
+git diff --name-only "$(git log -1 --format=%h -- .agents/skills/verify-engine-switch-live/EngineSwitchLive.tla)"..HEAD -- Sources/KansoCore/Coordinator/DictationCoordinator.swift
 ```
 
 ## Run the check
@@ -44,5 +45,6 @@ Read every result with the `/statechart` skill, passing:
 
 ## Bounds and what is left out
 
-- Models 1 recording session with live insertion enabled, 1 committed delta, and at most 1 provider switch.
+- Up to 3 dictations (each superseding the last at any point), 2 provider switches, 1 inserted delta per dictation.
+- Safety only: it does not prove that a provider eventually answers.
 - Does not model clipboard snapshot/restore (covered by `verify-live-insertion-clipboard`).

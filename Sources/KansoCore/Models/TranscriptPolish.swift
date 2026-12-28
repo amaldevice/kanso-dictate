@@ -12,7 +12,8 @@ import Foundation
 /// and is **never** polished retroactively.
 public enum TranscriptPolish {
     private static let closingPunctuation: Set<Character> = [
-        ".", ",", ";", ":", "!", "?", "%", ")", "]", "}", "\"", "'", "\u{2019}", "\u{201D}",
+        // Straight quotes are absent on purpose: `say "hi"` opens with one.
+        ".", ",", ";", ":", "!", "?", "%", ")", "]", "}", "\u{2019}", "\u{201D}",
     ]
 
     public static func polish(_ text: String) -> String {

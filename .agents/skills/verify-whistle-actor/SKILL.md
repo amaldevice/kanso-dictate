@@ -9,15 +9,17 @@ Checks whether Swift actor reentrancy allows `runtime.unloadModels()` to execute
 
 ## Properties checked
 
-1. **`StaleHandleNeverStopsNew`** — Calling `stopStreamSession(id:)` with an older stream ID never stops a newer active stream.
-   - *Status at sync commit:* **Holds** (`activeStreamID == id` guards `stopStreamSession`).
-2. **`NoUnloadDuringProcess`** — `runtime.unloadModels()` and `loader(config)` never run concurrently with an in-flight `transcribe(...)`, `session.process(chunk:)`, or `session.stop()` call.
-   - *Harm if broken:* Concurrent native C++ access while models are unloading or reloading risks a crash or use-after-free.
-   - *Status at sync commit:* **Holds** (`beginLoad` and `unload()` transition state synchronously, detach active stream handles, and call `waitForActiveProcesses()` before stopping the stream, unloading models, or loading the next variant; verified with TLC: 55 states, 157 steps).
+Every one holds. Each safeguard is a `CONSTANT`; `mutants/<Safeguard>.<Property>.cfg` turns it off and `scripts/verify-formal-mutants.sh` requires TLC to find that property broken.
+
+1. **`NoConcurrentNativeAccess`**: at most one call is inside the native library, which keeps global state. Safeguards: `exclusively`, and `beginLoad` swapping the runtime inside it. Broken before: actor reentrancy let `transcribe` overlap `process(chunk:)`, stream creation, and stop.
+2. **`NoNativeCallAfterUnload`**: no call runs on a runtime after its `unloadModels()`, including across a variant switch. Safeguard: a superseded `makeStreamSession` stops its stream inside its own exclusive section.
+3. **`ReadyRuntimeIsLoaded`**: the runtime in `.ready` was never unloaded.
+4. **`StaleHandleNeverStopsNew`**: an old stream handle never stops a newer stream.
+5. **`NoStrandedWaiter`**: queued callers always have a running call that will release them.
 
 ## Coverage record
 
-- **Sync commit:** `645c545`
+- **Sync commit:** the commit that last changed the model (`git log -1 --format=%h -- .agents/skills/verify-whistle-actor/WhistleActor.tla`); the model was matched to the Swift code in that same commit
 - **Covered file and functions:**
   - `Sources/KansoCore/Engines/WhistleEngine.swift`:
     - `WhistleTranscriptionActor.initialize(config:)`
@@ -32,7 +34,7 @@ Checks whether Swift actor reentrancy allows `runtime.unloadModels()` to execute
 ## Check if a change touches covered code
 
 ```sh
-git diff --name-only b9ffeda..HEAD -- Sources/KansoCore/Engines/WhistleEngine.swift
+git diff --name-only "$(git log -1 --format=%h -- .agents/skills/verify-whistle-actor/WhistleActor.tla)"..HEAD -- Sources/KansoCore/Engines/WhistleEngine.swift
 ```
 
 ## Run the check
@@ -46,5 +48,6 @@ Read every result with the `/statechart` skill, passing:
 
 ## Bounds and what is left out
 
-- Models 2 variants (1, 2), 1 ready runtime, up to 2 stream sessions (IDs 1, 2), 1 in-flight native call (`transcribe` / `processStreamChunk` / `stopStreamSession`), and 1 `unload` or variant reload in flight.
-- Does not model `initialize(config:)` download/coalescing or `unload()` interrupting an in-flight `.initializing` load (covered by `testWhistleUnloadDuringInFlightLoadWaitsBeforeNextLoad()`).
+- 2 runtimes (one load or variant switch, also cancelled by `unload`), 2 stream creations, 2 process calls, 1 `transcribe`, 1 `unload`, 1 stop through a stale handle.
+- With the `Gate` mutant, `unload` also overlaps `process`; the old code drained process calls first, so only the other overlaps in that mutant were real.
+- Does not model `initialize(config:)` coalescing, a failing load, or a second variant switch.

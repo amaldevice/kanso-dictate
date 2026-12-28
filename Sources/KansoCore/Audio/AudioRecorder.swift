@@ -172,20 +172,17 @@ public final class AudioRecorder: @unchecked Sendable {
 
     /// Flushes any partial chunk, then finishes the chunk stream.
     private func flushAndFinishChunkStream() {
-        var remainder: [Float]?
         var continuation: AsyncStream<[Float]>.Continuation?
         lock.withLock {
             continuation = chunkContinuation
             chunkContinuation = nil
             if !chunkBuffer.isEmpty {
-                remainder = chunkBuffer
+                continuation?.yield(chunkBuffer)
                 chunkBuffer.removeAll(keepingCapacity: false)
                 _emittedChunkCount += 1
             }
         }
-        if let remainder {
-            continuation?.yield(remainder)
-        }
+        // Outside the lock: finishing runs `onTermination`, which takes it.
         continuation?.finish()
     }
 
@@ -281,25 +278,21 @@ public final class AudioRecorder: @unchecked Sendable {
             if status != .error, let channelData = convertedBuffer.floatChannelData?[0] {
                 let frameCount = Int(convertedBuffer.frameLength)
                 let newSamples = Array(UnsafeBufferPointer(start: channelData, count: frameCount))
-                var readyChunks: [[Float]] = []
-                var continuation: AsyncStream<[Float]>.Continuation?
                 self.lock.withLock {
                     guard self._state == .recording else { return }
                     self.accumulatedSamples.append(contentsOf: newSamples)
-                    if self.chunkContinuation != nil {
+                    // Yielding under the lock keeps chunks ordered with the
+                    // final flush in `stopRecording()`, which may run while
+                    // this callback is still in flight. The stream buffers
+                    // without bound, so it never blocks the audio thread.
+                    if let continuation = self.chunkContinuation {
                         self.chunkBuffer.append(contentsOf: newSamples)
                         while self.chunkBuffer.count >= self.chunkSize {
-                            readyChunks.append(Array(self.chunkBuffer.prefix(self.chunkSize)))
+                            continuation.yield(Array(self.chunkBuffer.prefix(self.chunkSize)))
                             self.chunkBuffer.removeFirst(self.chunkSize)
                             self._emittedChunkCount += 1
                         }
                     }
-                    continuation = self.chunkContinuation
-                }
-                // Yield outside the lock; the stream is unbounded-buffered so
-                // this never blocks the audio thread.
-                for chunk in readyChunks {
-                    continuation?.yield(chunk)
                 }
             }
         }

@@ -11,14 +11,18 @@
  *       beginLiveSession(), LiveTextInjectorSession.append(),
  *       claimFinish(), finish(), finishAndWait(), restoreSnapshot()
  *
- * Bound: up to 2 sequential sessions (S1, S2), 1 committed delta per session,
+ *       inject(text:), takeUserClipboard()
+ *
+ * Bound: 1 one-shot paste, up to 2 sequential sessions (S1, S2), 1 committed delta per session,
  * at most 1 external mid-session user copy, and 2 apps (appA, appB).
  *)
 EXTENDS Naturals, Integers
 
+CONSTANT InheritOneShot \* beginLiveSession() takes over a pending inject() restore
+
 Sessions == {1, 2}
 Apps == {"appA", "appB"}
-Contents == {"original", "userCopy", "delta1", "delta2"}
+Contents == {"original", "userCopy", "delta1", "delta2", "dictated"}
 
 DeltaOf(s) == IF s = 1 THEN "delta1" ELSE "delta2"
 
@@ -36,12 +40,19 @@ VARIABLES
     sessStagedChange, \* [s \in Sessions |-> lastStagedChangeCount (-1 = nil)]
     sessTarget,       \* [s \in Sessions |-> targetPID captured in beginLiveSession]
     pendingRestore,   \* [s \in Sessions |-> TRUE iff delayed restore Task is in flight]
+    appended,         \* [s \in Sessions |-> TRUE after its one delta was attempted]
+    oneShot,          \* inject(text:): "unused" | "pending" (restore delay running) | "done"
+    oneSnap,          \* user clipboard captured by inject()
+    oneChange,        \* changeCount of the text inject() staged
     pastedWrongApp,   \* TRUE if append() ever staged while frontmost # targetPID
     clobberedUserCopy \* TRUE if append() or restoreSnapshot() ever overwrote a mid-session user copy
 
 vars == <<pbContent, pbChange, frontmost, userCopied, copySession, nextSess,
           currentSess, sessState, sessSnap, sessInitChange, sessStagedChange,
-          sessTarget, pendingRestore, pastedWrongApp, clobberedUserCopy>>
+          sessTarget, pendingRestore, appended, oneShot, oneSnap, oneChange,
+          pastedWrongApp, clobberedUserCopy>>
+
+oneVars == <<oneShot, oneSnap, oneChange>>
 
 Init ==
     /\ pbContent = "original"
@@ -57,6 +68,10 @@ Init ==
     /\ sessStagedChange = [s \in Sessions |-> -1]
     /\ sessTarget = [s \in Sessions |-> "appA"]
     /\ pendingRestore = [s \in Sessions |-> FALSE]
+    /\ appended = [s \in Sessions |-> FALSE]
+    /\ oneShot = "unused"
+    /\ oneSnap = "original"
+    /\ oneChange = -1
     /\ pastedWrongApp = FALSE
     /\ clobberedUserCopy = FALSE
 
@@ -77,6 +92,7 @@ StartSession ==
            prevRestores == toCheck \in Sessions /\ pbChange = sessStagedChange[toCheck]
            newContent == IF prevRestores THEN sessSnap[toCheck] ELSE pbContent
            newChange  == IF prevRestores THEN pbChange + 1 ELSE pbChange
+           inherits   == InheritOneShot /\ oneShot = "pending" /\ newChange = oneChange
        IN /\ pbContent' = newContent
           /\ pbChange' = newChange
           /\ sessState' = [x \in Sessions |->
@@ -85,14 +101,15 @@ StartSession ==
               ELSE sessState[x]]
           /\ pendingRestore' = [x \in Sessions |->
               IF x = prev \/ x = toCheck THEN FALSE ELSE pendingRestore[x]]
-          /\ sessSnap' = [sessSnap EXCEPT ![s] = newContent]
+          /\ sessSnap' = [sessSnap EXCEPT ![s] = IF inherits THEN oneSnap ELSE newContent]
           /\ sessInitChange' = [sessInitChange EXCEPT ![s] = newChange]
-          /\ sessStagedChange' = [sessStagedChange EXCEPT ![s] = -1]
+          /\ sessStagedChange' = [sessStagedChange EXCEPT ![s] = IF inherits THEN oneChange ELSE -1]
+          /\ oneShot' = IF inherits THEN "done" ELSE oneShot
           /\ sessTarget' = [sessTarget EXCEPT ![s] = frontmost]
           /\ currentSess' = s
           /\ nextSess' = s + 1
           /\ clobberedUserCopy' = (clobberedUserCopy \/ (prevRestores /\ pbContent = "userCopy"))
-    /\ UNCHANGED <<frontmost, userCopied, copySession, pastedWrongApp>>
+    /\ UNCHANGED <<frontmost, userCopied, copySession, pastedWrongApp, appended, oneSnap, oneChange>>
 
 (*
  * LiveTextInjectorSession.append(delta)
@@ -104,7 +121,8 @@ AppendDelta(s) ==
     /\ s \in Sessions
     /\ s = currentSess
     /\ sessState[s] = "active"
-    /\ sessStagedChange[s] = -1
+    /\ ~appended[s]
+    /\ appended' = [appended EXCEPT ![s] = TRUE]
     /\ LET expected == IF sessStagedChange[s] # -1 THEN sessStagedChange[s] ELSE sessInitChange[s]
        IN IF frontmost # sessTarget[s] \/ pbChange # expected
           THEN /\ sessState' = [sessState EXCEPT ![s] = "paused"]
@@ -117,7 +135,7 @@ AppendDelta(s) ==
                /\ clobberedUserCopy' = (clobberedUserCopy \/ (copySession = s))
                /\ UNCHANGED sessState
     /\ UNCHANGED <<frontmost, userCopied, copySession, nextSess, currentSess,
-                   sessSnap, sessInitChange, sessTarget, pendingRestore>>
+                   sessSnap, sessInitChange, sessTarget, pendingRestore, oneVars>>
 
 (*
  * LiveTextInjectorSession.finish() / claimFinish() called by coordinator
@@ -133,7 +151,7 @@ FinishSession(s) ==
     /\ currentSess' = 0
     /\ UNCHANGED <<pbContent, pbChange, frontmost, userCopied, copySession,
                    nextSess, sessSnap, sessInitChange, sessStagedChange,
-                   sessTarget, pastedWrongApp, clobberedUserCopy>>
+                   sessTarget, pastedWrongApp, clobberedUserCopy, appended, oneVars>>
 
 (*
  * The delayed Task spawned by finish() / finishAndWait() executes:
@@ -150,7 +168,31 @@ RunScheduledRestore(s) ==
        ELSE UNCHANGED <<pbContent, pbChange, clobberedUserCopy>>
     /\ UNCHANGED <<frontmost, userCopied, copySession, nextSess, currentSess,
                    sessState, sessSnap, sessInitChange, sessStagedChange,
-                   sessTarget, pastedWrongApp>>
+                   sessTarget, pastedWrongApp, appended, oneVars>>
+
+(* A batch dictation pastes with inject(text:); its restore runs after a delay. *)
+OneShotInject ==
+    /\ oneShot = "unused"
+    /\ currentSess = 0
+    /\ \A s \in Sessions : ~pendingRestore[s]
+    /\ oneShot' = "pending"
+    /\ oneSnap' = pbContent
+    /\ oneChange' = pbChange + 1
+    /\ pbContent' = "dictated"
+    /\ pbChange' = pbChange + 1
+    /\ UNCHANGED <<frontmost, userCopied, copySession, nextSess, currentSess, sessState,
+                   sessSnap, sessInitChange, sessStagedChange, sessTarget, pendingRestore,
+                   appended, pastedWrongApp, clobberedUserCopy>>
+
+OneShotRestore ==
+    /\ oneShot = "pending"
+    /\ oneShot' = "done"
+    /\ IF pbChange = oneChange
+       THEN pbContent' = oneSnap /\ pbChange' = pbChange + 1
+       ELSE UNCHANGED <<pbContent, pbChange>>
+    /\ UNCHANGED <<frontmost, userCopied, copySession, nextSess, currentSess, sessState,
+                   sessSnap, sessInitChange, sessStagedChange, sessTarget, pendingRestore,
+                   appended, oneSnap, oneChange, pastedWrongApp, clobberedUserCopy>>
 
 (* External event: user copies something new onto the pasteboard mid-session. *)
 UserCopies ==
@@ -162,7 +204,7 @@ UserCopies ==
     /\ copySession' = currentSess
     /\ UNCHANGED <<frontmost, nextSess, currentSess, sessState, sessSnap,
                    sessInitChange, sessStagedChange, sessTarget, pendingRestore,
-                   pastedWrongApp, clobberedUserCopy>>
+                   pastedWrongApp, clobberedUserCopy, appended, oneVars>>
 
 (* External event: user switches frontmost application. *)
 SwitchApp ==
@@ -171,11 +213,12 @@ SwitchApp ==
     /\ UNCHANGED <<pbContent, pbChange, userCopied, copySession, nextSess,
                    currentSess, sessState, sessSnap, sessInitChange,
                    sessStagedChange, sessTarget, pendingRestore,
-                   pastedWrongApp, clobberedUserCopy>>
+                   pastedWrongApp, clobberedUserCopy, appended, oneVars>>
 
 (* Clean terminal state so TLC does not report deadlock when all work is done. *)
 Done ==
     /\ currentSess = 0
+    /\ oneShot # "pending"
     /\ \A s \in Sessions : pendingRestore[s] = FALSE
     /\ \A s \in Sessions : sessState[s] \in {"unused", "finished"}
     /\ UNCHANGED vars
@@ -188,6 +231,8 @@ Next ==
     \/ FinishSession(2)
     \/ RunScheduledRestore(1)
     \/ RunScheduledRestore(2)
+    \/ OneShotInject
+    \/ OneShotRestore
     \/ UserCopies
     \/ SwitchApp
     \/ Done
@@ -209,12 +254,12 @@ NeverPasteWrongApp ==
 (* Invariant 3: A session must never snapshot a previous session's transient delta. *)
 NoTransientDeltaSnapshot ==
     \A s \in Sessions :
-        sessState[s] # "unused" => sessSnap[s] \notin {"delta1", "delta2"}
+        sessState[s] # "unused" => sessSnap[s] \notin {"delta1", "delta2", "dictated"}
 
 (* Invariant 4: Once all sessions and pending restores finish (and user didn't copy),
  * the clipboard must hold the original content, never a leftover transient delta. *)
 OriginalRestoredWhenIdle ==
-    (currentSess = 0 /\ \A s \in Sessions : ~pendingRestore[s] /\ ~userCopied)
+    (currentSess = 0 /\ oneShot # "pending" /\ \A s \in Sessions : ~pendingRestore[s] /\ ~userCopied)
         => pbContent = "original"
 
 =============================================================================

@@ -6,7 +6,6 @@ import CoreGraphics
 public enum TextInjectorError: Error, LocalizedError, Sendable, Equatable {
     case emptyText
     case eventCreationFailed
-    case targetAppNotFound
 
     public var errorDescription: String? {
         switch self {
@@ -14,8 +13,6 @@ public enum TextInjectorError: Error, LocalizedError, Sendable, Equatable {
             return "Cannot inject empty or whitespace-only text."
         case .eventCreationFailed:
             return "Failed to synthesize CGEvent keyboard event."
-        case .targetAppNotFound:
-            return "Target application is not running or invalid."
         }
     }
 }
@@ -56,16 +53,33 @@ public final class TextInjector: @unchecked Sendable {
     /// guarding. Injectable for tests; defaults to the real frontmost app.
     public let frontmostPIDProvider: @Sendable () -> pid_t?
 
+    /// Posts the paste keystroke. Injectable so failures are testable. The
+    /// default presses a real Cmd+V only when staging on `.general`: Cmd+V
+    /// always pastes the general pasteboard, so pressing it for text staged
+    /// anywhere else (tests) would paste the user's own clipboard into
+    /// whatever app is frontmost.
+    private let pasteKeystroke: @Sendable () throws -> Void
+
+    /// The user's clipboard while a one-shot paste is staged over it.
+    /// Whoever stages next inside the restore delay takes this over instead
+    /// of mistaking the dictated text for the user's own copy.
+    @MainActor private var pendingRestore: (snapshot: PasteboardSnapshot, changeCount: Int)?
+
     public init(
         restoreDelayMs: UInt64 = 200,
         pasteboard: NSPasteboard = .general,
         frontmostPIDProvider: @escaping @Sendable () -> pid_t? = {
             NSWorkspace.shared.frontmostApplication?.processIdentifier
-        }
+        },
+        pasteKeystroke: (@Sendable () throws -> Void)? = nil
     ) {
         self.restoreDelayMs = restoreDelayMs
         self.pasteboard = pasteboard
         self.frontmostPIDProvider = frontmostPIDProvider
+        let isGeneral = pasteboard.name == .general
+        self.pasteKeystroke = pasteKeystroke ?? {
+            if isGeneral { try Self.synthesizeCommandV() }
+        }
     }
 
     /// Captures a complete multi-type snapshot of the general pasteboard.
@@ -140,6 +154,10 @@ public final class TextInjector: @unchecked Sendable {
 
     /// Synthesizes Cmd+V (paste) keystroke event.
     public func postPasteKeystroke() throws {
+        try pasteKeystroke()
+    }
+
+    private static func synthesizeCommandV() throws {
         guard let source = CGEventSource(stateID: .combinedSessionState) else {
             throw TextInjectorError.eventCreationFailed
         }
@@ -156,40 +174,50 @@ public final class TextInjector: @unchecked Sendable {
         keyUp.post(tap: .cghidEventTap)
     }
 
+    /// The user's clipboard contents: the pending one-shot restore if its
+    /// text is still staged (that restore is then cancelled and the caller
+    /// owns it), otherwise what is on the pasteboard now.
+    @MainActor
+    private func takeUserClipboard() -> (snapshot: PasteboardSnapshot, inheritedChangeCount: Int?) {
+        defer { pendingRestore = nil }
+        if let pending = pendingRestore, pending.changeCount == pasteboard.changeCount {
+            return (pending.snapshot, pending.changeCount)
+        }
+        return (Self.captureSnapshot(from: pasteboard), nil)
+    }
+
     /// Injects text into the frontmost application while safely backing up and restoring clipboard.
-    /// - Parameters:
-    ///   - text: The dictated transcription string to paste.
-    ///   - targetApp: Optional running application to ensure focus before pasting.
-    public func inject(text: String, targetApp: NSRunningApplication? = nil) async throws {
+    /// Main-actor bound like every pasteboard access here: `NSPasteboard` is
+    /// not thread-safe, and overlapping dictations crashed inside it.
+    @MainActor
+    public func inject(text: String) async throws {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw TextInjectorError.emptyText
         }
 
         // 1. Capture user's current clipboard
-        let snapshot = Self.captureSnapshot(from: pasteboard)
+        let snapshot = takeUserClipboard().snapshot
 
-        // 2. Re-focus target application if specified
-        if let targetApp = targetApp {
-            if #available(macOS 14.0, *) {
-                targetApp.activate()
-            } else {
-                targetApp.activate(options: [.activateIgnoringOtherApps])
-            }
-            // Brief yield to allow window activation
-            try? await Task.sleep(nanoseconds: 20_000_000) // 20ms
+        // 2. Stage text on pasteboard with transient tags
+        let stagedChangeCount = stageTransientText(trimmed)
+
+        // 3. Synthesize Cmd+V key event
+        do {
+            try postPasteKeystroke()
+        } catch {
+            // Nothing will consume the staged text: put the clipboard back now.
+            Self.restoreSnapshot(snapshot, to: pasteboard, expectedChangeCount: stagedChangeCount)
+            throw error
         }
 
-        // 3. Stage text on pasteboard with transient tags
-        let expectedChangeCount = stageTransientText(trimmed)
-
-        // 4. Synthesize Cmd+V key event
-        try postPasteKeystroke()
-
-        // 5. Asynchronously restore user's previous clipboard after target app processes paste
-        Task { [restoreDelayMs, pasteboard] in
+        // 4. Asynchronously restore user's previous clipboard after target app processes paste
+        pendingRestore = (snapshot, stagedChangeCount)
+        Task { @MainActor in
             try? await Task.sleep(nanoseconds: restoreDelayMs * 1_000_000)
-            Self.restoreSnapshot(snapshot, to: pasteboard, expectedChangeCount: expectedChangeCount)
+            guard let pending = pendingRestore, pending.changeCount == stagedChangeCount else { return }
+            pendingRestore = nil
+            Self.restoreSnapshot(pending.snapshot, to: pasteboard, expectedChangeCount: stagedChangeCount)
         }
     }
 
@@ -197,11 +225,14 @@ public final class TextInjector: @unchecked Sendable {
     /// captures the frontmost app. Deltas are appended chunk-by-chunk via
     /// `LiveTextInjectorSession.append` and the clipboard is restored exactly
     /// once by `finish()` (unless the user copied something meanwhile).
+    @MainActor
     public func beginLiveSession() -> LiveTextInjectorSession {
-        LiveTextInjectorSession(
+        let clipboard = takeUserClipboard()
+        return LiveTextInjectorSession(
             injector: self,
             pasteboard: pasteboard,
-            snapshot: Self.captureSnapshot(from: pasteboard),
+            snapshot: clipboard.snapshot,
+            inheritedChangeCount: clipboard.inheritedChangeCount,
             initialChangeCount: pasteboard.changeCount,
             targetPID: frontmostPIDProvider(),
             frontmostPIDProvider: frontmostPIDProvider
@@ -241,6 +272,7 @@ public final class LiveTextInjectorSession: @unchecked Sendable {
         injector: TextInjector,
         pasteboard: NSPasteboard,
         snapshot: PasteboardSnapshot,
+        inheritedChangeCount: Int?,
         initialChangeCount: Int,
         targetPID: pid_t?,
         frontmostPIDProvider: @escaping @Sendable () -> pid_t?
@@ -249,6 +281,9 @@ public final class LiveTextInjectorSession: @unchecked Sendable {
         self.pasteboard = pasteboard
         self.snapshot = snapshot
         self.initialChangeCount = initialChangeCount
+        // Still-staged text from a one-shot paste is ours to restore even
+        // if this session never appends anything.
+        self.lastStagedChangeCount = inheritedChangeCount
         self.targetPID = targetPID
         self.frontmostPIDProvider = frontmostPIDProvider
     }
@@ -258,6 +293,7 @@ public final class LiveTextInjectorSession: @unchecked Sendable {
     /// Refuses when the frontmost app changed, or when the clipboard was
     /// changed outside this session since the last staged delta (staging
     /// would clobber that content). After finishing, always `.empty`.
+    @MainActor
     public func append(_ text: String) throws -> AppendResult {
         guard !text.isEmpty else { return .empty }
         lock.lock()
@@ -292,6 +328,7 @@ public final class LiveTextInjectorSession: @unchecked Sendable {
         }
     }
 
+    @MainActor
     private func restoreIfNeeded() {
         guard let stagedChangeCount = claimRestore() else { return }
         TextInjector.restoreSnapshot(
@@ -307,7 +344,7 @@ public final class LiveTextInjectorSession: @unchecked Sendable {
     public func finish() {
         guard claimFinish() != nil else { return }
         let delayMs = injector.restoreDelayMs
-        Task {
+        Task { @MainActor in
             try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
             self.restoreIfNeeded()
         }
@@ -317,6 +354,7 @@ public final class LiveTextInjectorSession: @unchecked Sendable {
     /// sleeping, even if `finish()` / `finishAndWait()` already entered its
     /// grace delay. Used on supersede/cancel/reset paths so the next dictation
     /// cycle never snapshots a still-staged transient delta.
+    @MainActor
     public func finishImmediately() {
         _ = claimFinish()
         restoreIfNeeded()
@@ -324,6 +362,7 @@ public final class LiveTextInjectorSession: @unchecked Sendable {
 
     /// Like `finish()` but awaits the grace delay and restore — used on the
     /// normal release path so the clipboard is settled before the next cycle.
+    @MainActor
     public func finishAndWait() async {
         guard claimFinish() != nil else { return }
         try? await Task.sleep(nanoseconds: injector.restoreDelayMs * 1_000_000)

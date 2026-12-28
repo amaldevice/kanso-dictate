@@ -69,33 +69,38 @@ public final class HistoryStore: @unchecked Sendable {
     }
 
     public func addRecord(_ record: HistoryRecord) {
-        lock.lock()
-        cachedRecords.insert(record, at: 0) // Newest first
-        let current = cachedRecords
-        lock.unlock()
-        persist(records: current)
+        lock.withLock {
+            cachedRecords.insert(record, at: 0) // Newest first
+            persistLocked()
+        }
     }
 
     public func clear() {
-        lock.lock()
-        cachedRecords.removeAll()
-        lock.unlock()
-        persist(records: [])
+        lock.withLock {
+            cachedRecords.removeAll()
+            persistLocked()
+        }
     }
 
     private func load() {
         lock.lock()
         defer { lock.unlock() }
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([HistoryRecord].self, from: data) else {
-            cachedRecords = []
-            return
+        guard let data = try? Data(contentsOf: fileURL) else { return }
+        do {
+            cachedRecords = try JSONDecoder().decode([HistoryRecord].self, from: data)
+        } catch {
+            // The next save would replace the file: keep the unreadable
+            // original beside it so the user's history stays recoverable.
+            let backup = fileURL.deletingPathExtension()
+                .appendingPathExtension("unreadable-\(UUID().uuidString).json")
+            try? FileManager.default.moveItem(at: fileURL, to: backup)
+            NSLog("KansoDictate: history could not be read; kept as %@", backup.lastPathComponent)
         }
-        cachedRecords = decoded
     }
 
-    private func persist(records: [HistoryRecord]) {
-        guard let data = try? JSONEncoder().encode(records) else { return }
+    /// Writes while `lock` is held, so files land in the order changes happened.
+    private func persistLocked() {
+        guard let data = try? JSONEncoder().encode(cachedRecords) else { return }
         try? data.write(to: fileURL, options: .atomic)
     }
 }

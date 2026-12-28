@@ -8,10 +8,10 @@ export const colors = {
 };
 
 export const state = (v) => {
-  const anyPending = v.pendingRestore[1] || v.pendingRestore[2];
+  const anyPending = v.pendingRestore[1] || v.pendingRestore[2] || v.oneShot === "pending";
   const snapBad =
-    (v.sessState[1] !== "unused" && (v.sessSnap[1] === "delta1" || v.sessSnap[1] === "delta2")) ||
-    (v.sessState[2] !== "unused" && (v.sessSnap[2] === "delta1" || v.sessSnap[2] === "delta2"));
+    (v.sessState[1] !== "unused" && ["delta1", "delta2", "dictated"].includes(v.sessSnap[1])) ||
+    (v.sessState[2] !== "unused" && ["delta1", "delta2", "dictated"].includes(v.sessSnap[2]));
 
   if (snapBad) {
     if (v.currentSess === 0 && !anyPending && !v.userCopied && v.pbContent !== "original") {
@@ -42,10 +42,10 @@ export const state = (v) => {
 };
 
 export const group = (v) => {
-  const anyPending = v.pendingRestore[1] || v.pendingRestore[2];
+  const anyPending = v.pendingRestore[1] || v.pendingRestore[2] || v.oneShot === "pending";
   const snapBad =
-    (v.sessState[1] !== "unused" && (v.sessSnap[1] === "delta1" || v.sessSnap[1] === "delta2")) ||
-    (v.sessState[2] !== "unused" && (v.sessSnap[2] === "delta1" || v.sessSnap[2] === "delta2"));
+    (v.sessState[1] !== "unused" && ["delta1", "delta2", "dictated"].includes(v.sessSnap[1])) ||
+    (v.sessState[2] !== "unused" && ["delta1", "delta2", "dictated"].includes(v.sessSnap[2]));
   if (snapBad) return "corrupted";
   if (v.currentSess === 0 && !anyPending) return "idle";
   if (v.currentSess === 0 && anyPending) return "restoring";
@@ -64,6 +64,10 @@ export const step = (action, from, to) => {
     case "RunScheduledRestore":
       if (from.pbContent !== to.pbContent) return "restore writes snapshot";
       return "restore skipped";
+    case "OneShotInject":
+      return "one-shot paste";
+    case "OneShotRestore":
+      return from.pbContent !== to.pbContent ? "restore writes snapshot" : "restore skipped";
     case "UserCopies":
       return "user copies";
     case "SwitchApp":

@@ -16,6 +16,7 @@ private func makeUniquePasteboard() -> NSPasteboard {
     NSPasteboard.withUniqueName()
 }
 
+@MainActor
 private func testLiveSessionStagesDeltasAndRestoresClipboard() async throws {
     let pasteboard = makeUniquePasteboard()
     pasteboard.clearContents()
@@ -61,6 +62,7 @@ private func testLiveSessionStagesDeltasAndRestoresClipboard() async throws {
     assert(pasteboard.string(forType: .string) == "ORIGINAL")
 }
 
+@MainActor
 private func testLiveSessionPreservesMidSessionUserCopy() async throws {
     let pasteboard = makeUniquePasteboard()
     pasteboard.clearContents()
@@ -87,6 +89,7 @@ private func testLiveSessionPreservesMidSessionUserCopy() async throws {
     )
 }
 
+@MainActor
 private func testLiveSessionFocusGuard() async throws {
     let pasteboard = makeUniquePasteboard()
     pasteboard.clearContents()
@@ -116,6 +119,7 @@ private func testLiveSessionFocusGuard() async throws {
     assert(pasteboard.string(forType: .string) == "ORIGINAL")
 }
 
+@MainActor
 private func testLiveSessionFinishImmediatelyRestoresOriginalBeforeNextSession() async throws {
     let pasteboard = makeUniquePasteboard()
     pasteboard.clearContents()

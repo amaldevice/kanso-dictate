@@ -24,7 +24,7 @@ public struct FloatingHUDView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             if coordinator.liveInsertionPaused {
-                Text("Insertion paused — app changed")
+                Text("Insertion paused — app or clipboard changed")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(.orange)
             }

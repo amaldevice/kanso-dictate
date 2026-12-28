@@ -1,121 +1,149 @@
 ---------------------- MODULE EngineSwitchLive ----------------------
 (*
- * TLA+ model of DictationCoordinator.setEngine(_:) mid-live-insertion
- * transitioning from live insertion to batch delivery on the same recording.
+ * DictationCoordinator pipeline generations: starting, stopping, superseding
+ * and switching the engine at any moment, including while the previous
+ * dictation is still finishing.
  *
- * Maps to:
- *   - Sources/KansoCore/Coordinator/DictationCoordinator.swift
- *       startDictation(), setEngine(_:), startLiveLoop(...),
- *       resetLivePreview(), stopDictation(forceCommit:),
- *       finishLiveDictation(...), deliverTranscript(...)
+ * Maps to Sources/KansoCore/Coordinator/DictationCoordinator.swift
+ *   startDictation, stopDictation, setEngine, applyPendingEngine (via
+ *   resetLivePreview), startLiveLoop, finishLiveDictation,
+ *   finishLiveInsertion, invalidatePipeline.
  *
- * Bound: 1 recording session with live insertion enabled, 1 committed chunk
- * already pasted, at most 1 provider switch via setEngine(_:).
+ * Bound: 3 dictations, 2 engine switches, 1 inserted delta per dictation.
  *)
-EXTENDS Naturals, Integers
+EXTENDS Naturals
+
+CONSTANTS
+    DeferWhileFinishing, \* setEngine defers once recording has stopped
+    DeferAfterInsert,    \* setEngine defers once live text was pasted
+    GenerationGuard,     \* finish tasks check pipelineGeneration before delivering
+    ApplyPendingAtEnd    \* every ending applies the deferred engine
+
+MaxSessions == 3
+MaxSwitches == 2
 
 VARIABLES
-    coordState,       \* "idle" | "recording" | "transcribing" | "done"
-    liveActive,       \* TRUE iff liveLoopTask # nil
-    alreadyInserted,  \* TRUE iff live insertion already pasted >= 1 delta into target app
-    engineSwitched,   \* TRUE after setEngine(differentEngine) took effect
-    deferredSwitch,   \* TRUE when setEngine(differentEngine) is queued until live insertion finishes
-    staleDelivery,    \* TRUE if a cancelled live/batch task delivered after generation bumped
-    duplicatePaste    \* TRUE if batch path pasted full transcript after live delta was already inserted
+    state,         \* "idle" | "recording" | "transcribing"
+    gen,           \* pipelineGeneration
+    session,       \* current dictation number
+    insertion,     \* this dictation inserts live text
+    loop,          \* liveLoopTask # nil
+    inserted,      \* liveInsertedText is not empty
+    engine,        \* activeEngine
+    pending,       \* pendingEngine (0 = nil)
+    switches,
+    tasks,         \* finish tasks not yet completed: [gen, session, live]
+    staleDelivery, \* a superseded dictation delivered
+    duplicatePaste \* a batch transcript was pasted over inserted live text
 
-vars == <<coordState, liveActive, alreadyInserted, engineSwitched, deferredSwitch, staleDelivery, duplicatePaste>>
+vars == <<state, gen, session, insertion, loop, inserted, engine, pending,
+          switches, tasks, staleDelivery, duplicatePaste>>
 
 Init ==
-    /\ coordState = "idle"
-    /\ liveActive = FALSE
-    /\ alreadyInserted = FALSE
-    /\ engineSwitched = FALSE
-    /\ deferredSwitch = FALSE
+    /\ state = "idle"
+    /\ gen = 0
+    /\ session = 0
+    /\ insertion = FALSE
+    /\ loop = FALSE
+    /\ inserted = FALSE
+    /\ engine = 0
+    /\ pending = 0
+    /\ switches = 0
+    /\ tasks = {}
     /\ staleDelivery = FALSE
     /\ duplicatePaste = FALSE
 
-StartLiveRecording ==
-    /\ coordState = "idle"
-    /\ coordState' = "recording"
-    /\ liveActive' = TRUE
-    /\ UNCHANGED <<alreadyInserted, engineSwitched, deferredSwitch, staleDelivery, duplicatePaste>>
+ApplyPending ==
+    /\ engine' = IF pending # 0 THEN pending ELSE engine
+    /\ pending' = 0
+
+StartDictation ==
+    /\ state # "recording"
+    /\ session < MaxSessions
+    /\ state' = "recording"
+    /\ gen' = gen + 1
+    /\ session' = session + 1
+    /\ insertion' \in BOOLEAN
+    /\ loop' \in BOOLEAN          \* batch-only engines have no live loop
+    /\ inserted' = FALSE
+    /\ ApplyPending
+    /\ UNCHANGED <<switches, tasks, staleDelivery, duplicatePaste>>
 
 LiveInsertsDelta ==
-    /\ coordState = "recording"
-    /\ liveActive = TRUE
-    /\ alreadyInserted = FALSE
-    /\ alreadyInserted' = TRUE
-    /\ UNCHANGED <<coordState, liveActive, engineSwitched, deferredSwitch, staleDelivery, duplicatePaste>>
+    /\ state = "recording" /\ loop /\ insertion /\ ~inserted
+    /\ inserted' = TRUE
+    /\ UNCHANGED <<state, gen, session, insertion, loop, engine, pending, switches, tasks, staleDelivery, duplicatePaste>>
 
-(*
- * DictationCoordinator.setEngine(newEngine) when identifierChanged:
- * - If live insertion already pasted text, defer into pendingEngine so the
- *   batch path never re-pastes the full recording on top of live deltas.
- * - Otherwise cancel liveLoopTask and continue on the batch path.
- *)
-SwitchEngineDifferent ==
-    /\ coordState = "recording"
-    /\ liveActive = TRUE
-    /\ engineSwitched = FALSE
-    /\ deferredSwitch = FALSE
-    /\ IF alreadyInserted
-       THEN /\ deferredSwitch' = TRUE
-            /\ UNCHANGED <<liveActive, engineSwitched>>
-       ELSE /\ liveActive' = FALSE
-            /\ engineSwitched' = TRUE
-            /\ UNCHANGED deferredSwitch
-    /\ UNCHANGED <<coordState, alreadyInserted, staleDelivery, duplicatePaste>>
+\* setEngine with a different provider.
+SwitchEngine ==
+    /\ switches < MaxSwitches
+    /\ switches' = switches + 1
+    /\ IF loop /\ (\/ (DeferWhileFinishing /\ state # "recording")
+                   \/ (DeferAfterInsert /\ insertion /\ inserted))
+       THEN /\ pending' = switches + 1
+            /\ UNCHANGED <<engine, gen, loop>>
+       ELSE /\ engine' = switches + 1
+            /\ pending' = 0
+            /\ gen' = IF loop THEN gen + 1 ELSE gen
+            /\ loop' = FALSE
+    /\ UNCHANGED <<state, session, insertion, inserted, tasks, staleDelivery, duplicatePaste>>
 
 StopDictation ==
-    /\ coordState = "recording"
-    /\ coordState' = "transcribing"
-    /\ UNCHANGED <<liveActive, alreadyInserted, engineSwitched, deferredSwitch, staleDelivery, duplicatePaste>>
+    /\ state = "recording"
+    /\ state' = "transcribing"
+    /\ gen' = IF loop THEN gen ELSE gen + 1
+    /\ tasks' = tasks \cup {[gen |-> gen', session |-> session, live |-> loop /\ insertion]}
+    /\ UNCHANGED <<session, insertion, loop, inserted, engine, pending, switches, staleDelivery, duplicatePaste>>
 
-(* Finish via live insertion path and apply any deferred pendingEngine. *)
-FinishLive ==
-    /\ coordState = "transcribing"
-    /\ liveActive = TRUE
-    /\ coordState' = "done"
-    /\ liveActive' = FALSE
-    /\ engineSwitched' = (engineSwitched \/ deferredSwitch)
-    /\ deferredSwitch' = FALSE
-    /\ UNCHANGED <<alreadyInserted, staleDelivery, duplicatePaste>>
+\* Under 0.3 s, or the recorder failed to stop.
+AbortRecording ==
+    /\ state = "recording"
+    /\ state' = "idle"
+    /\ gen' = gen + 1
+    /\ loop' = FALSE
+    /\ inserted' = FALSE
+    /\ IF ApplyPendingAtEnd THEN ApplyPending ELSE UNCHANGED <<engine, pending>>
+    /\ UNCHANGED <<session, insertion, switches, tasks, staleDelivery, duplicatePaste>>
 
-(*
- * Finish via batch path (only when liveLoopTask == nil).
- *)
-FinishBatchFullRecording ==
-    /\ coordState = "transcribing"
-    /\ liveActive = FALSE
-    /\ coordState' = "done"
-    /\ duplicatePaste' = (duplicatePaste \/ alreadyInserted)
-    /\ UNCHANGED <<liveActive, alreadyInserted, engineSwitched, deferredSwitch, staleDelivery>>
+\* A finish task resumes, successfully or not. Providers may ignore
+\* cancellation, so a superseded task still gets here.
+FinishTask(t) ==
+    /\ t \in tasks
+    /\ tasks' = tasks \ {t}
+    /\ IF GenerationGuard /\ t.gen # gen
+       THEN UNCHANGED <<state, loop, inserted, engine, pending, staleDelivery, duplicatePaste>>
+       ELSE /\ state' = "idle"
+            /\ loop' = FALSE
+            /\ inserted' = FALSE
+            /\ staleDelivery' = (staleDelivery \/ t.session # session)
+            /\ duplicatePaste' = (duplicatePaste \/ (~t.live /\ t.session = session /\ inserted))
+            /\ IF ApplyPendingAtEnd THEN ApplyPending ELSE UNCHANGED <<engine, pending>>
+    /\ UNCHANGED <<gen, session, insertion, switches>>
 
-Done ==
-    /\ coordState = "done"
-    /\ UNCHANGED vars
+Finish == \E t \in tasks : FinishTask(t)
+
+Done == state = "idle" /\ UNCHANGED vars
 
 Next ==
-    \/ StartLiveRecording
+    \/ StartDictation
     \/ LiveInsertsDelta
-    \/ SwitchEngineDifferent
+    \/ SwitchEngine
     \/ StopDictation
-    \/ FinishLive
-    \/ FinishBatchFullRecording
+    \/ AbortRecording
+    \/ Finish
     \/ Done
 
-TypeOK ==
-    /\ coordState \in {"idle", "recording", "transcribing", "done"}
-    /\ liveActive \in BOOLEAN
-    /\ alreadyInserted \in BOOLEAN
-    /\ engineSwitched \in BOOLEAN
+\* A superseded dictation never delivers.
+NoStaleGenerationDelivery == ~staleDelivery
 
-(* Invariant 1: Cancelled generations never deliver text. *)
-NoStaleGenerationDelivery ==
-    ~staleDelivery
+\* One recording never pastes the same words twice.
+NoDuplicatePasteAfterEngineSwitch == ~duplicatePaste
 
-(* Invariant 2: A single recording never pastes the same dictated words twice. *)
-NoDuplicatePasteAfterEngineSwitch ==
-    ~duplicatePaste
+\* While transcribing, some task still owns the job of leaving that state.
+NeverStrandedTranscribing ==
+    state = "transcribing" => \E t \in tasks : t.gen = gen
+
+\* The engine the user chose is active once nothing is running.
+ChosenEngineActiveWhenIdle == state = "idle" => pending = 0
 
 =============================================================================

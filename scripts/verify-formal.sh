@@ -10,6 +10,8 @@ strict_skills=(
   "whistle-actor"
   "engine-switch-live"
   "event-tap-lifecycle"
+  "ptt-trigger-semantics"
+  "live-bridge-drain"
 )
 
 for s in "${strict_skills[@]}"; do

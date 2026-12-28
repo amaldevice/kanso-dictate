@@ -352,12 +352,20 @@ public final class EventTapManager: @unchecked Sendable {
         keyUpCallback?()
     }
 
-    /// Re-enables the active tap if it was disabled by OS timeout or user input.
+    /// Re-enables the active tap if it was disabled by OS timeout or user
+    /// input, then drops a press whose release happened during the outage —
+    /// otherwise hold mode keeps the microphone recording.
     public func processTapDisabled() {
         lock.lock()
         let session = (_lifecycleState == .running) ? activeSession : nil
         lock.unlock()
-        session?.reenable()
+        guard let session else { return }
+        session.reenable()
+        // Only when no Option key is down at all: a side-specific mask that
+        // the flags source omits must not end a key that is still held.
+        if environment.currentModifierFlags() & (Constants.alternateMask | Constants.leftOptionMask | Constants.rightOptionMask) == 0 {
+            resyncModifierState()
+        }
     }
 
     /// Processes a modifier flags-changed event and transitions `keyPressState` accordingly.

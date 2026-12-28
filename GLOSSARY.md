@@ -38,4 +38,4 @@ The opt-in mode for whichever provider is live-capable (currently `Whistle`, `De
 A speech-to-text implementation sending audio over HTTP to a cloud endpoint: either an OpenAI-compatible `/v1/audio/transcriptions` endpoint (e.g. Groq, OpenAI, Mistral Voxtral, Fireworks AI, Together AI, Ollama, self-hosted vLLM) or a first-class proprietary engine (Gemini Developer API, Deepgram, Cloudflare Workers AI, AssemblyAI, Speechmatics, Rev.ai, ElevenLabs Scribe).
 
 ### History Store
-The local database layer (implemented via `SwiftData`) recording past dictations, timestamps, durations, and target application identifiers.
+The local JSON file (`HistoryStore`, in Application Support) recording past dictations with their timestamps, durations, engine identifiers, and whether they are incomplete. An unreadable file is set aside, never overwritten.

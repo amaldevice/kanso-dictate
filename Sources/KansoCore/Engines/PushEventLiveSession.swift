@@ -43,8 +43,8 @@ public struct PushEventLiveSessionConfig: Sendable {
     public var parseEvent: @Sendable (WebSocketMessage) throws -> PushTranscriptEvent
     /// Encodes one PCM16 audio frame for the wire.
     public var audioMessages: @Sendable (Data) -> [WebSocketMessage]
-    /// Invoked after each audio frame is successfully sent (and
-    /// marked sent): providers count transmitted frames here (e.g.
+    /// Invoked after each audio frame is successfully sent (just
+    /// before it is marked sent): providers count transmitted frames here (e.g.
     /// Speechmatics' `EndOfStream.last_seq_no`) so failed sends never
     /// inflate the count (#74).
     public var didSendFrame: @Sendable () -> Void
@@ -158,7 +158,7 @@ private actor PushEventBridgeState {
     private var stopped = false
     private var stopClaimed = false
     private var stopFinished = false
-    private var terminalSeen = false
+    private(set) var terminalSeen = false
     private var settleAnchorAt: TimeInterval?
     private var receiveEnded = false
     private var transportCancelClaimed = false
@@ -614,11 +614,16 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
     }
 
     private func waitForDrain(timeout: TimeInterval) async -> Bool {
-        let deadline = Date().addingTimeInterval(max(0, timeout))
+        // Monotonic, so a wall-clock change cannot stretch or skip it.
+        let deadline = ProcessInfo.processInfo.systemUptime + max(0, timeout)
         while true {
             if await state.isDrainComplete { return true }
             if Task.isCancelled { return false }
-            if Date() >= deadline { return false }
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                // The deadline bounds the settle window; it must not turn a
+                // transcript the provider already completed into a timeout.
+                return await state.terminalSeen
+            }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
     }
@@ -712,8 +717,10 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
                     for message in config.audioMessages(frame.data) {
                         try await transport.send(message)
                     }
-                    await state.markSent(frame.seq, frameDurationSeconds: frameDuration)
+                    // Before `markSent`, which releases a waiting `process`:
+                    // a stop right after it must see this frame counted.
                     config.didSendFrame()
+                    await state.markSent(frame.seq, frameDurationSeconds: frameDuration)
                 } catch {
                     await state.latchTransportFailure(Self.mapTransportError(error))
                     sendFailed = true
@@ -782,7 +789,8 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
         if error is CancellationError {
             return .networkError("Live session cancelled")
         }
-        return .networkError(String(describing: error))
+        // `localizedDescription`, so a URL (and any key in it) never leaks.
+        return .networkError(error.localizedDescription)
     }
 
     private static func mapParseError(_ error: Error) -> STTError {

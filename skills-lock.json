@@ -1,0 +1,26 @@
+{
+  "skills": {
+    "create-formal-verification-skill": {
+      "commit": "37a77f767cd0a409a746e00bff005f6a9166d218",
+      "computedHash": "24ff958480cc5852a2738b6dc49ad1709294fc566372c96c5101618ffb8b16cf",
+      "skillPath": "harness/pstack/claude-code/skills/create-formal-verification-skill/SKILL.md",
+      "source": "cursor/plugins",
+      "sourceType": "github"
+    },
+    "maintain-formal-verification-skill": {
+      "commit": "37a77f767cd0a409a746e00bff005f6a9166d218",
+      "computedHash": "c383b2f2322065c1c2b3adf9ae4532a846af1d5cedb49e3c6d1b8b2432e7910d",
+      "skillPath": "harness/pstack/claude-code/skills/maintain-formal-verification-skill/SKILL.md",
+      "source": "cursor/plugins",
+      "sourceType": "github"
+    },
+    "statechart": {
+      "commit": "37a77f767cd0a409a746e00bff005f6a9166d218",
+      "computedHash": "c38cbb8ea6132277c409262604751b6dc546d29a7121ace1161096fdeef44f3b",
+      "skillPath": "harness/pstack/claude-code/skills/statechart/SKILL.md",
+      "source": "cursor/plugins",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

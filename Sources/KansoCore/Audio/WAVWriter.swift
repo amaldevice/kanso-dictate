@@ -58,12 +58,7 @@ public enum WAVWriter {
         withUnsafeBytes(of: &dataSizeLE) { data.append(contentsOf: $0) }
         
         // 4. PCM 16-bit payload (clamp and scale from float [-1.0, 1.0])
-        for sample in samples {
-            let clamped = max(-1.0, min(1.0, sample))
-            let int16Sample = Int16(clamped * 32767.0)
-            var le = int16Sample.littleEndian
-            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
-        }
+        data.append(PCM16Converter.pcm16Data(from: samples))
         
         return data
     }
