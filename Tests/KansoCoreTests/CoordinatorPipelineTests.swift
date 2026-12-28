@@ -307,6 +307,12 @@ func runCoordinatorPipelineTests() async {
     print("✔ DictationCoordinator live insertion focus-loss path verified")
     await testLiveInsertionStreamErrorRecordsPartialAsIncomplete()
     print("✔ DictationCoordinator live insertion stream-error partial history verified")
+    await testFailedPasteKeepsTranscriptInHistory()
+    print("✔ DictationCoordinator failed paste keeps transcript in history verified")
+    await testFailedLivePasteKeepsFullTranscriptInHistory()
+    print("✔ DictationCoordinator failed live paste keeps full transcript verified")
+    await testLiveInsertionStreamDeadBeforeTextFallsBackToBatch()
+    print("✔ DictationCoordinator live insertion batch fallback verified")
     await testLiveInsertionMicroTapInsertsNothing()
     print("✔ DictationCoordinator live insertion micro-tap verified")
     await testDeepgramShapedLiveInsertionReconstructsExactly()
@@ -324,9 +330,10 @@ private func makeInsertionCoordinator(
     recorder: PipelineMockChunkRecorder,
     engine: ControllableLiveEngine,
     pasteboard: NSPasteboard,
-    frontmost: LockedBox<pid_t?>
+    frontmost: LockedBox<pid_t?>,
+    pasteKeystroke: (@Sendable () throws -> Void)? = nil
 ) -> (coordinator: DictationCoordinator, historyStore: HistoryStore, cleanup: () -> Void) {
-    let injector = TextInjector(restoreDelayMs: 0, pasteboard: pasteboard, frontmostPIDProvider: { frontmost.value })
+    let injector = TextInjector(restoreDelayMs: 0, pasteboard: pasteboard, frontmostPIDProvider: { frontmost.value }, pasteKeystroke: pasteKeystroke)
     let tempHistoryURL = FileManager.default.temporaryDirectory
         .appendingPathComponent("test_insertion_history_\(UUID().uuidString).json")
     let historyStore = HistoryStore(fileURL: tempHistoryURL)
@@ -470,6 +477,117 @@ private func testLiveInsertionStreamErrorRecordsPartialAsIncomplete() async {
     assert(historyStore.records.first?.isIncomplete == true, "Partial delivery must be flagged incomplete")
     assert(coordinator.lastTranscribedText == "Turn off the")
     assert(engine.batchCallCount == 0, "No duplicate insertion from any retry")
+}
+
+private func errorMessage(_ state: DictationState) -> String? {
+    if case .error(let message) = state { return message }
+    return nil
+}
+
+@MainActor
+private func testFailedPasteKeepsTranscriptInHistory() async {
+    let pasteboard = NSPasteboard.withUniqueName()
+    pasteboard.clearContents()
+    pasteboard.setString("ORIGINAL", forType: .string)
+    let engine = scriptedLiveEngine()
+    let (coordinator, historyStore, cleanup) = makeInsertionCoordinator(
+        recorder: PipelineMockChunkRecorder(), engine: engine, pasteboard: pasteboard, frontmost: LockedBox(100),
+        pasteKeystroke: { throw TextInjectorError.eventCreationFailed }
+    )
+    defer { cleanup() }
+    coordinator.liveInsertionEnabled = false // one-shot batch paste
+
+    coordinator.startDictation()
+    coordinator.stopDictation()
+    await pollUntil { errorMessage(coordinator.state) != nil }
+    assert(errorMessage(coordinator.state)?.contains("saved to history") == true, "Got \(coordinator.state)")
+    assert(historyStore.records.map(\.text) == ["Batch fallback final"], "Unpasted transcript must be saved, got \(historyStore.records)")
+    assert(historyStore.records.first?.isIncomplete == true)
+    assert(pasteboard.string(forType: .string) == "ORIGINAL", "Clipboard must be restored")
+}
+
+/// The paste fails on the first or the second delta: either way the stream
+/// keeps running and history gets everything that was said, exactly once.
+@MainActor
+private func testFailedLivePasteKeepsFullTranscriptInHistory() async {
+    for failingPaste in 1...2 {
+        let pasteboard = NSPasteboard.withUniqueName()
+        pasteboard.clearContents()
+        pasteboard.setString("ORIGINAL", forType: .string)
+        let recorder = PipelineMockChunkRecorder(stubbedDuration: 3.0)
+        let engine = scriptedLiveEngine()
+        let pastes = LockedBox(0)
+        let (coordinator, historyStore, cleanup) = makeInsertionCoordinator(
+            recorder: recorder, engine: engine, pasteboard: pasteboard, frontmost: LockedBox(100),
+            pasteKeystroke: {
+                let count = pastes.withLock { $0 += 1; return $0 }
+                if count >= failingPaste { throw TextInjectorError.eventCreationFailed }
+            }
+        )
+        defer { cleanup() }
+
+        coordinator.startDictation()
+        for _ in 0..<3 { recorder.pushChunk([0.1]) }
+        await pollUntil { coordinator.liveCommittedText == "Turn off the kitchen lights." }
+        coordinator.stopDictation()
+        await pollUntil { errorMessage(coordinator.state) != nil }
+        assert(errorMessage(coordinator.state)?.contains("Live insertion failed") == true, "Got \(coordinator.state)")
+        assert(historyStore.records.map(\.text) == ["Turn off the kitchen lights. Please."], "Got \(historyStore.records.map(\.text))")
+        assert(historyStore.records.first?.isIncomplete == true)
+        assert(pastes.value == failingPaste, "No paste may follow a failed one")
+        assert(engine.batchCallCount == 0, "The stream was healthy: no batch request")
+        assert(pasteboard.string(forType: .string) == "ORIGINAL", "Clipboard must be restored")
+    }
+}
+
+@MainActor
+private func testLiveInsertionStreamDeadBeforeTextFallsBackToBatch() async {
+    enum Case: CaseIterable { case pasted, focusLost, batchFails }
+    for scenario in Case.allCases {
+        let pasteboard = NSPasteboard.withUniqueName()
+        pasteboard.clearContents()
+        pasteboard.setString("ORIGINAL", forType: .string)
+        let frontmost = LockedBox<pid_t?>(100)
+        let recorder = PipelineMockChunkRecorder(stubbedDuration: 3.0)
+        let engine = scriptedLiveEngine()
+        engine.errorOnProcessIndex = 0
+        engine.finalStep = LiveStreamStep(committedDelta: "", pendingText: "", language: "en")
+        if scenario == .batchFails { engine.batchError = STTError.networkError("simulated batch failure") }
+        let staged = LockedBox<[String]>([])
+        let board = LockedBox(pasteboard)
+        let (coordinator, historyStore, cleanup) = makeInsertionCoordinator(
+            recorder: recorder, engine: engine, pasteboard: pasteboard, frontmost: frontmost,
+            pasteKeystroke: {
+                let text = board.value.string(forType: .string) ?? "nil"
+                staged.withLock { $0.append(text) }
+            }
+        )
+        defer { cleanup() }
+        var notices: [String] = []
+        coordinator.onErrorNotification = { notices.append($0) }
+
+        coordinator.startDictation()
+        recorder.pushChunk([0.1]) // throws in the stream session
+        await pollUntil { engine.sessions.first?.stopCount == 1 }
+        if scenario == .focusLost { frontmost.withLock { $0 = 200 } }
+        coordinator.stopDictation()
+        await pollUntil { coordinator.state != .transcribing }
+
+        assert(engine.batchCallCount == 1, "Exactly one batch request, got \(engine.batchCallCount)")
+        assert(pasteboard.string(forType: .string) == "ORIGINAL", "Clipboard must be restored")
+        switch scenario {
+        case .pasted, .focusLost:
+            assert(coordinator.state == .idle, "Got \(coordinator.state)")
+            assert(staged.value == (scenario == .pasted ? ["Batch fallback final"] : []), "Got \(staged.value)")
+            assert(historyStore.records.map(\.text) == ["Batch fallback final"], "Got \(historyStore.records)")
+            assert(historyStore.records.first?.isIncomplete == (scenario == .focusLost))
+            assert(notices.count == 1 && notices[0].contains("Full transcription was used"), "Got \(notices)")
+        case .batchFails:
+            let message = errorMessage(coordinator.state) ?? ""
+            assert(message.contains("simulated stream failure") && message.contains("simulated batch failure"), "Got \(coordinator.state)")
+            assert(staged.value.isEmpty && historyStore.records.isEmpty, "Nothing was transcribed")
+        }
+    }
 }
 
 @MainActor
@@ -754,6 +872,7 @@ private final class ControllableLiveEngine: LiveStreamingEngine, @unchecked Send
     var scriptedSteps: [LiveStreamStep] = []
     var finalStep = LiveStreamStep(committedDelta: "", pendingText: "", language: "en")
     var errorOnProcessIndex: Int?
+    var batchError: Error?
 
     var batchCallCount: Int { lock.withLock { _batchCallCount } }
     var sessions: [MockLiveSession] { lock.withLock { _sessions } }
@@ -764,6 +883,7 @@ private final class ControllableLiveEngine: LiveStreamingEngine, @unchecked Send
         prompt: String?
     ) async throws -> TranscriptionResult {
         lock.withLock { _batchCallCount += 1 }
+        if let batchError { throw batchError }
         return TranscriptionResult(
             text: batchResultText,
             durationSeconds: 1.0,

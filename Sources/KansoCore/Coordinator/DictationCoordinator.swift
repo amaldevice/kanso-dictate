@@ -120,6 +120,8 @@ public final class DictationCoordinator: ObservableObject {
     private var liveEngine: (any LiveStreamingEngine)?
     private var liveInsertionSession: LiveTextInjectorSession?
     private var liveFocusLost: Bool = false
+    /// First failed live paste. Insertion stops there; the stream keeps going.
+    private var liveInsertionError: Error?
     private var recordingWatchdogTask: Task<Void, Never>?
     private var pendingEngine: (any SpeechToTextEngine)?
     /// Monotonic start of the current recording; the duration cap counts from here.
@@ -419,6 +421,21 @@ public final class DictationCoordinator: ObservableObject {
         )
     }
 
+    /// Pastes whatever part of `text` is not in the document yet. A failed
+    /// paste pauses insertion instead of throwing, so the rest of the
+    /// dictation is still transcribed and can be saved to history.
+    private func appendLiveText(upTo text: String, to insertion: LiveTextInjectorSession) {
+        guard !liveFocusLost, liveInsertionError == nil else { return }
+        let suffix = Self.remainder(of: text, after: liveInsertedText)
+        guard !suffix.isEmpty else { return }
+        do {
+            applyInsertionResult(try insertion.append(suffix), insertedText: text)
+        } catch {
+            liveInsertionError = error
+            liveInsertionPaused = true
+        }
+    }
+
     /// Applies one live-append outcome to insertion state. `.clipboardChanged`
     /// pauses insertion exactly like focus loss: the user's clipboard content
     /// is never staged over, and the remainder is preserved in history.
@@ -495,6 +512,7 @@ public final class DictationCoordinator: ObservableObject {
         liveInsertedText = ""
         liveInsertionPaused = false
         liveFocusLost = false
+        liveInsertionError = nil
         liveFinalStep = nil
         liveLoopError = nil
         liveProcessedChunkCount = 0
@@ -545,14 +563,8 @@ public final class DictationCoordinator: ObservableObject {
                     self.liveCommittedText = Self.joinedTranscript(self.liveCommittedText, step.committedDelta)
                     self.livePendingText = step.pendingText
                     self.liveProcessedChunkCount += 1
-                    if let insertionSession, !self.liveFocusLost {
-                        let suffix = Self.remainder(of: self.liveCommittedText, after: self.liveInsertedText)
-                        if !suffix.isEmpty {
-                            self.applyInsertionResult(
-                                try insertionSession.append(suffix),
-                                insertedText: self.liveCommittedText
-                            )
-                        }
+                    if let insertionSession {
+                        self.appendLiveText(upTo: self.liveCommittedText, to: insertionSession)
                     }
                 }
             } catch {
@@ -646,7 +658,7 @@ public final class DictationCoordinator: ObservableObject {
                     guard !Task.isCancelled, self.pipelineGeneration == generation else { return }
                     self.liveSessionNearLimit = false
                     self.pipelineTask = nil
-                    self.state = .error("Transcription/Injection failed: \(error.localizedDescription)")
+                    self.state = .error(Self.deliveryFailureMessage(error))
                 }
             }
         } catch {
@@ -659,8 +671,16 @@ public final class DictationCoordinator: ObservableObject {
         }
     }
 
+    private nonisolated static func deliveryFailureMessage(_ error: Error) -> String {
+        guard let injection = error as? TextInjectorError, injection != .emptyText else {
+            return "Transcription/Injection failed: \(error.localizedDescription)"
+        }
+        return "Could not insert the text: \(error.localizedDescription) It was saved to history."
+    }
+
     /// Shared delivery tail for batch and live-finalized dictations: inject
-    /// the text and record history, generation-guarded. Returns false when
+    /// the text and record history, generation-guarded. A failed paste still
+    /// records the text, flagged incomplete, before rethrowing. Returns false when
     /// superseded mid-delivery (the new cycle owns coordinator state then).
     private func deliverTranscript(
         _ text: String,
@@ -670,7 +690,19 @@ public final class DictationCoordinator: ObservableObject {
     ) async throws -> Bool {
         guard !text.isEmpty else { return true }
         state = .inserting
-        try await injector.inject(text: text)
+        do {
+            try await injector.inject(text: text)
+        } catch {
+            if error as? TextInjectorError != .emptyText {
+                recordHistory(
+                    text: text,
+                    durationSeconds: durationSeconds,
+                    engineIdentifier: engineIdentifier,
+                    isIncomplete: true
+                )
+            }
+            throw error
+        }
         // Pasted, so it belongs in history even if superseded meanwhile.
         recordHistory(
             text: text,
@@ -747,11 +779,11 @@ public final class DictationCoordinator: ObservableObject {
                 self.resetLivePreview()
                 self.pipelineTask = nil
                 let message: String
-                if let liveError {
+                if let liveError, !(error is TextInjectorError) {
                     message = "Live transcription failed: \(liveError.localizedDescription). "
                         + "Batch transcription also failed: \(error.localizedDescription)"
                 } else {
-                    message = "Transcription/Injection failed: \(error.localizedDescription)"
+                    message = Self.deliveryFailureMessage(error)
                 }
                 self.state = .error(message)
             }
@@ -759,10 +791,13 @@ public final class DictationCoordinator: ObservableObject {
     }
 
     /// Finalizes a live-insertion dictation: appends the stream flush suffix,
-    /// restores the clipboard exactly once, and records history. On stream
-    /// failure only the inserted prefix is recorded (flagged incomplete) and
-    /// the error surfaces; on focus loss the full transcript is saved to
-    /// history undelivered and nothing is pasted into the new frontmost app.
+    /// restores the clipboard exactly once, and records history.
+    /// - Stream failed before anything was pasted: the batch transcript is
+    ///   inserted instead, through the same focus and clipboard guards.
+    /// - Stream failed later: only the inserted prefix is recorded (flagged
+    ///   incomplete), as a batch paste would duplicate it.
+    /// - Focus lost or a paste failed: the full transcript is saved to history
+    ///   and nothing more is pasted.
     private func finishLiveInsertion(
         recording: AudioRecording,
         generation: UInt64,
@@ -772,40 +807,54 @@ public final class DictationCoordinator: ObservableObject {
             insertion.finish()
             return
         }
-        let engineIdentifier = liveEngine?.identifier ?? activeEngine.identifier
-        let fullText = liveFinalStep.map {
+        var engineIdentifier = liveEngine?.identifier ?? activeEngine.identifier
+        var fullText = liveFinalStep.map {
             Self.joinedTranscript(liveCommittedText, $0.committedDelta)
         } ?? liveCommittedText
-        let failure = liveLoopError
-        var insertionFailure: Error?
+        var failure = liveLoopError
+        var failureMessage = failure.map { "Live transcription failed: \($0.localizedDescription)" }
+        var notices: [String] = []
+        let nothingPasted = liveInsertedText.isEmpty && !liveFocusLost && liveInsertionError == nil
 
-        if failure == nil && !liveFocusLost {
-            let suffix = Self.remainder(of: fullText, after: liveInsertedText)
-            if !suffix.isEmpty {
-                do {
-                    applyInsertionResult(try insertion.append(suffix), insertedText: fullText)
-                } catch {
-                    insertionFailure = error
-                }
+        if let streamError = failure, nothingPasted {
+            do {
+                let result = try await (liveEngine ?? activeEngine).transcribe(
+                    audioData: recording.wavData,
+                    language: nil,
+                    prompt: nil
+                )
+                // Superseding already tore the insertion session down.
+                guard !Task.isCancelled, pipelineGeneration == generation else { return }
+                fullText = TranscriptPolish.polish(result.text)
+                engineIdentifier = result.engineIdentifier
+                failure = nil
+                notices.append("Live transcription failed: \(streamError.localizedDescription). Full transcription was used instead.")
+            } catch {
+                guard !Task.isCancelled, pipelineGeneration == generation else { return }
+                failureMessage = "Live transcription failed: \(streamError.localizedDescription). "
+                    + "Batch transcription also failed: \(error.localizedDescription)"
             }
+        }
+
+        if failure == nil {
+            appendLiveText(upTo: fullText, to: insertion)
         }
 
         let savedText: String
         let endState: DictationState
-        var notice: String?
-        if let failure {
-            // Stream died: record what landed in the document (or the full
-            // known transcript when insertion had already paused), flagged.
-            savedText = liveFocusLost ? fullText : liveInsertedText
-            endState = .error("Live transcription failed: \(failure.localizedDescription)")
-        } else if let insertionFailure {
-            savedText = liveInsertedText
-            endState = .error("Live insertion failed: \(insertionFailure.localizedDescription)")
+        if failure != nil {
+            // Stream died: record what landed in the document, or the full
+            // known transcript when that was not (all) pasted.
+            savedText = nothingPasted || liveInsertionPaused ? fullText : liveInsertedText
+            endState = .error(failureMessage ?? "Live transcription failed")
+        } else if let liveInsertionError {
+            savedText = fullText
+            endState = .error("Live insertion failed: \(liveInsertionError.localizedDescription) The full text was saved to history.")
         } else {
             savedText = fullText
             endState = .idle
             if liveFocusLost {
-                notice = "Live insertion paused: another app came to the front or the clipboard changed. The full text was saved to history."
+                notices.append("Live insertion paused: another app came to the front or the clipboard changed. The full text was saved to history.")
             }
         }
         // Recorded before the wait below, during which a new dictation may
@@ -828,7 +877,7 @@ public final class DictationCoordinator: ObservableObject {
         guard !Task.isCancelled, pipelineGeneration == generation else { return }
 
         lastTranscribedText = savedText
-        if let notice { onErrorNotification?(notice) }
+        if !notices.isEmpty { onErrorNotification?(notices.joined(separator: " ")) }
         resetLivePreview()
         pipelineTask = nil
         state = endState
