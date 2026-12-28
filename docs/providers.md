@@ -13,6 +13,27 @@ they appear.
   - Groq `whisper-large-v3-turbo` achieves sub-250ms round-trip transcription.
   - Multipart/form-data streaming constructed in memory with custom vocabulary prompt biasing and automatic endpoint URL normalization.
 
+## Peel Listen 1 (local, English only)
+
+[Peel Listen 1](https://huggingface.co/BananaPeelLabs/peel-listen-1) runs on the CPU through `sherpa-onnx`; audio never leaves the Mac. The model downloads once, pinned by revision and SHA-256.
+
+| Variant | Download | Word error rate (model card, not reproduced here) |
+|---|---|---|
+| Accurate (`71mb`, default) | 73 MB | 6.49% |
+| Compact (`46mb`) | 48 MB | 6.83% |
+
+- **English only.** Whistle stays the recommended default for English; use another provider for other languages.
+- **Live preview/insertion:** the model cannot stream, so the sentence in progress is transcribed again on each chunk and shown as unconfirmed. It is committed (and inserted) when you pause for 0.8 seconds, or after 20 seconds without a pause. Text therefore lands a sentence at a time, not word by word.
+- **Numbers** are written as words ("fifty three").
+- **Licences:** model and runtime Apache-2.0, ONNX Runtime and Silero VAD MIT; see `ThirdPartyLicenses/`.
+
+**Smoke test** with the real runtime and weights (downloaded on first run; use any 16 kHz mono 16-bit WAV of English speech, and set `KANSO_PEEL_MODEL_DIR` to keep the weights out of the app's own model folder):
+
+```sh
+scripts/fetch-sherpa-onnx.sh
+KANSO_PEEL_SMOKE_WAV=/path/to/speech.wav swift run KansoCoreTests --suites PeelListen
+```
+
 ## Deepgram
 
 Deepgram ($200 credit; live preview, plus the same opt-in live insertion as Whistle).

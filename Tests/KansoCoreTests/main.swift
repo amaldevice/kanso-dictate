@@ -637,7 +637,7 @@ func testDynamicEngineSwitching() async {
     let suiteName = "test.dictation.switching.\(UUID().uuidString)"
     let testDefaults = UserDefaults(suiteName: suiteName)!
     // Verify STTProviderMode enum
-    assert(STTProviderMode.allCases == [.remote, .local, .whistle, .gemini, .deepgram, .cloudflare, .assemblyai, .speechmatics, .revai, .elevenlabs])
+    assert(STTProviderMode.allCases == [.remote, .local, .whistle, .peel, .gemini, .deepgram, .cloudflare, .assemblyai, .speechmatics, .revai, .elevenlabs])
     assert(STTProviderMode.remote.rawValue == "remote")
     assert(STTProviderMode.local.rawValue == "local")
     assert(STTProviderMode.whistle.rawValue == "whistle")

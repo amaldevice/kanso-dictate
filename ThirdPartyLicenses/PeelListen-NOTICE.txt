@@ -1,0 +1,18 @@
+The Peel Listen 1 provider in Kanso Dictate uses the following software.
+
+Apache License, Version 2.0 (PeelListen-Apache-2.0-LICENSE.txt):
+
+- Peel Listen 1 speech model weights by BananaPeelLabs, downloaded on first
+  use from BananaPeelLabs/peel-listen-1 on Hugging Face, revision
+  53107e98fa259856a11193e615781767f2d0a968. A fine-tune of SpeedASR-v1-65M
+  by SpeedAudio (Apache License, Version 2.0).
+
+- sherpa-onnx 2.0.4 (libsherpa-onnx-c-api.dylib), from k2-fsa/sherpa-onnx.
+
+MIT License:
+
+- ONNX Runtime 1.28.2 (libonnxruntime.dylib), from microsoft/onnxruntime
+  (PeelListen-ONNXRuntime-LICENSE.txt).
+
+- Silero VAD v4 (silero_vad.onnx, downloaded with the model), from
+  snakers4/silero-vad (PeelListen-SileroVAD-LICENSE.txt).

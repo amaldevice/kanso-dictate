@@ -32,6 +32,8 @@ BUNDLE_DIR=".build/bin/${APP_NAME}.app"
 # keychain holding it.
 IDENTITY="${KANSO_CODESIGN_IDENTITY:-}"
 
+./scripts/fetch-sherpa-onnx.sh
+
 echo "==> Building ${APP_NAME} (${CONFIGURATION})..."
 # Package only the app product: compiling every product would also build the
 # KansoCoreTests executable, which packaging neither needs nor ships.
@@ -43,6 +45,7 @@ echo "==> Packaging into ${BUNDLE_DIR}..."
 rm -rf "${BUNDLE_DIR}"
 mkdir -p "${BUNDLE_DIR}/Contents/MacOS"
 mkdir -p "${BUNDLE_DIR}/Contents/Resources"
+mkdir -p "${BUNDLE_DIR}/Contents/Frameworks"
 
 cp "${BIN_PATH}" "${BUNDLE_DIR}/Contents/MacOS/KansoDictate"
 chmod +x "${BUNDLE_DIR}/Contents/MacOS/KansoDictate"
@@ -51,6 +54,8 @@ cp "Sources/KansoDictate/Resources/Info.plist" "${BUNDLE_DIR}/Contents/Info.plis
 cp "Sources/KansoDictate/Resources/AppIcon.icns" "${BUNDLE_DIR}/Contents/Resources/AppIcon.icns"
 cp "ThirdPartyLicenses/CactusCompute-LICENSE.txt" "${BUNDLE_DIR}/Contents/Resources/CactusCompute-LICENSE.txt"
 cp "ThirdPartyLicenses/CactusCompute-NOTICE.txt" "${BUNDLE_DIR}/Contents/Resources/CactusCompute-NOTICE.txt"
+cp ThirdPartyLicenses/PeelListen-*.txt "${BUNDLE_DIR}/Contents/Resources/"
+cp .build/sherpa-onnx/lib/*.dylib "${BUNDLE_DIR}/Contents/Frameworks/"
 
 KEYCHAIN_ARGS=()
 if [[ -n "${KANSO_CODESIGN_KEYCHAIN:-}" ]]; then
@@ -68,6 +73,9 @@ else
     echo "==>          ON but the app reports Not Granted. See README 'Stable Signing'." >&2
 fi
 
+# Nested code first: the app's signature covers the libraries' signatures.
+codesign --force --sign "${SIGNER}" ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} \
+    "${BUNDLE_DIR}"/Contents/Frameworks/*.dylib
 codesign --force --sign "${SIGNER}" ${KEYCHAIN_ARGS[@]+"${KEYCHAIN_ARGS[@]}"} \
     --entitlements "Sources/KansoDictate/Resources/KansoDictate.entitlements" \
     "${BUNDLE_DIR}"

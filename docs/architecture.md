@@ -27,7 +27,7 @@ transcription, and text injection. Provider-specific behaviour lives in
 │   DictationCoordinator  │ ──(Micro-Tap Guard: Duration >= 0.3s)
 └─────────────────────────┘
           │
-          ├──► Mode = Local  ──► [WhisperKitEngine / WhistleEngine]
+          ├──► Mode = Local  ──► [WhisperKitEngine / WhistleEngine / PeelListenEngine]
           └──► Mode = Remote ──► [OpenAICompatibleSTTEngine (Groq/OpenAI)]
           │
           ▼ (TranscriptionResult)

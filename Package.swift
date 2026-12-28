@@ -32,11 +32,16 @@ let package = Package(
                 .unsafeFlags(["-L\(packageDir)/Sources/CCactus/lib"])
             ]
         ),
+        // Header only. The library (35 MB) is fetched and bundled by
+        // scripts/build-app.sh and opened with dlopen, so a clean checkout
+        // builds and tests without it.
+        .target(name: "CSherpaOnnx"),
         .target(
             name: "KansoCore",
             dependencies: [
                 .product(name: "WhisperKit", package: "argmax-oss-swift"),
-                "CCactus"
+                "CCactus",
+                "CSherpaOnnx"
             ],
             swiftSettings: [
                 .enableUpcomingFeature("StrictConcurrency")

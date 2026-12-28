@@ -32,6 +32,8 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var whistleModelVariant: String
     @Published public var whistleLanguage: String
     @Published public var whistleKeywords: String
+    @Published public var peelModelVariant: String
+    @Published public var peelKeywords: String
     @Published public var liveInsertionEnabled: Bool
     @Published public var pttTrigger: PTTTriggerKey
     @Published public var triggerMode: PTTTriggerMode
@@ -77,6 +79,10 @@ public final class SettingsViewModel: ObservableObject {
         ).id
         self.whistleLanguage = UserDefaults.standard.string(forKey: "whistle_language") ?? ""
         self.whistleKeywords = UserDefaults.standard.string(forKey: "whistle_keywords") ?? ""
+        self.peelModelVariant = PeelListenVariant.variant(
+            forID: UserDefaults.standard.string(forKey: DictationCoordinator.peelModelVariantDefaultsKey)
+        ).id
+        self.peelKeywords = UserDefaults.standard.string(forKey: DictationCoordinator.peelKeywordsDefaultsKey) ?? ""
         self.liveInsertionEnabled = DictationCoordinator.resolvedLiveInsertionEnabled()
     }
 
@@ -95,6 +101,54 @@ public final class SettingsViewModel: ObservableObject {
     public var whistleDownloadButtonTitle: String {
         if isDownloadingSelectedWhistleVariant { return "Downloading…" }
         return whistleModelStatus == .ready ? "Model Downloaded" : "Download Model Now"
+    }
+
+    @Published public var peelModelStatusText: String = "Checking model…"
+    @Published public var peelModelStatus: PeelListenModelDownloader.ModelStatus?
+    @Published private(set) var peelDownloadingVariantID: String?
+
+    public var selectedPeelVariant: PeelListenVariant { .variant(forID: peelModelVariant) }
+
+    public var peelDownloadButtonTitle: String {
+        if peelDownloadingVariantID == peelModelVariant { return "Downloading…" }
+        return peelModelStatus == .ready ? "Model Downloaded" : "Download Model Now"
+    }
+
+    /// Verifies the selected variant's files by hash; an answer for a variant
+    /// that is no longer selected is dropped.
+    public func refreshPeelModelStatus() async {
+        let variant = selectedPeelVariant
+        peelModelStatus = nil
+        peelModelStatusText = "Checking model…"
+        let status = await Task.detached {
+            PeelListenModelDownloader.modelStatus(config: PeelListenConfig(variant: variant))
+        }.value
+        guard selectedPeelVariant == variant else { return }
+        peelModelStatus = status
+        switch status {
+        case .ready:
+            peelModelStatusText = "Model downloaded and verified (\(variant.approximateSize), on this Mac)."
+        case .missing:
+            peelModelStatusText = "Model not downloaded yet — it downloads once (\(variant.approximateSize)) on your first Peel Listen dictation, or use the button below."
+        case .invalid:
+            peelModelStatusText = "A model file is corrupt — download again to repair it."
+        }
+    }
+
+    public func downloadPeelModel() async {
+        guard peelDownloadingVariantID == nil else { return }
+        let variant = selectedPeelVariant
+        peelDownloadingVariantID = variant.id
+        peelModelStatusText = "Downloading \(variant.displayName) (\(variant.approximateSize))…"
+        defer { peelDownloadingVariantID = nil }
+        do {
+            try await PeelListenModelDownloader.ensureModelDownloaded(config: PeelListenConfig(variant: variant))
+            guard selectedPeelVariant == variant else { return }
+            await refreshPeelModelStatus()
+        } catch {
+            guard selectedPeelVariant == variant else { return }
+            peelModelStatusText = "\(error.localizedDescription) Use the button to retry."
+        }
     }
 
     /// Whether the selected provider can stream live (its factory-built
@@ -200,6 +254,8 @@ public final class SettingsViewModel: ObservableObject {
         UserDefaults.standard.set(whistleModelVariant, forKey: DictationCoordinator.whistleModelVariantDefaultsKey)
         UserDefaults.standard.set(whistleLanguage, forKey: "whistle_language")
         UserDefaults.standard.set(whistleKeywords, forKey: "whistle_keywords")
+        UserDefaults.standard.set(peelModelVariant, forKey: DictationCoordinator.peelModelVariantDefaultsKey)
+        UserDefaults.standard.set(peelKeywords, forKey: DictationCoordinator.peelKeywordsDefaultsKey)
         UserDefaults.standard.set(liveInsertionEnabled, forKey: DictationCoordinator.liveInsertionEnabledDefaultsKey)
         // Complete the #54 migration: the generalized key now carries the
         // choice, so the Whistle-era key is no longer consulted.
@@ -266,6 +322,7 @@ public struct SettingsView: View {
                         Text("Remote (OpenAI-Compatible)").tag(STTProviderMode.remote)
                         Text("Local (WhisperKit CoreML)").tag(STTProviderMode.local)
                         Text("Whistle (Local)").tag(STTProviderMode.whistle)
+                        Text("Peel Listen 1 (Local, English)").tag(STTProviderMode.peel)
                         Divider()
                         Text("Gemini (Free Tier)").tag(STTProviderMode.gemini)
                         Text("Deepgram (Free Tier)").tag(STTProviderMode.deepgram)
@@ -484,6 +541,43 @@ public struct SettingsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                     Text("Runs 100% locally on-device using \(selectedVariant.displayName) (\(selectedVariant.approximateSize), CPU). Supported languages: \(selectedVariant.supportedLanguages.joined(separator: ", ")). Unsupported language overrides fall back to auto-detect.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else if viewModel.providerMode == .peel {
+                    Picker("Model Variant:", selection: $viewModel.peelModelVariant) {
+                        ForEach(PeelListenVariant.allCases) { variant in
+                            Text("\(variant.displayName) (\(variant.approximateSize))").tag(variant.id)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .onChange(of: viewModel.peelModelVariant) { viewModel.save() }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(viewModel.peelModelStatusText)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .task(id: viewModel.peelModelVariant) { await viewModel.refreshPeelModelStatus() }
+
+                        Button(viewModel.peelDownloadButtonTitle) {
+                            Task { await viewModel.downloadPeelModel() }
+                        }
+                        .disabled(viewModel.peelDownloadingVariantID != nil || viewModel.peelModelStatus == .ready)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Keywords to favour, one per line (names, places, jargon):")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        TextEditor(text: $viewModel.peelKeywords)
+                            .font(.body)
+                            .frame(height: 64)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
+                            .onChange(of: viewModel.peelKeywords) { viewModel.save() }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Text("English only. Runs 100% locally on the CPU with Peel Listen 1. Live text is confirmed one sentence at a time, when you pause. Numbers are written as words.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else {
