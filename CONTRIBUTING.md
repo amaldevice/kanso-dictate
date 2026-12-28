@@ -109,6 +109,7 @@ kanso-dictate/
 │   ├── build-app.sh                            # Automated .app packager with codesign
 │   ├── build-dmg.sh                            # Drag-to-Applications DMG packager
 │   ├── fetch-cactus.sh                         # Pinned Cactus engine fetch + SHA-256 verification
+│   ├── fetch-sherpa-onnx.sh                    # Pinned sherpa-onnx runtime for Peel Listen (run by build-app.sh)
 │   └── make-icon.swift                         # Art → masked .icns icon pipeline
 ├── Sources/
 │   ├── KansoCore/                              # Core domain & infrastructure library
@@ -120,6 +121,8 @@ kanso-dictate/
 │   │   ├── Engines/
 │   │   │   ├── OpenAICompatibleSTTEngine.swift # Remote REST multipart STT client
 │   │   │   ├── WhisperKitEngine.swift          # Local Apple Neural Engine CoreML engine
+│   │   │   ├── PeelListenEngine.swift          # Local English CPU model (+ live streaming)
+│   │   │   ├── SherpaOnnxLibrary.swift         # sherpa-onnx loader and native runtime for Peel Listen
 │   │   │   └── WhistleEngine.swift             # Local 16.9MB CPU speech model (+ live streaming)
 │   │   ├── Hotkey/
 │   │   │   └── EventTapManager.swift           # CGEventTap Right Option PTT listener
