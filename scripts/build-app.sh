@@ -54,6 +54,7 @@ cp "Sources/KansoDictate/Resources/Info.plist" "${BUNDLE_DIR}/Contents/Info.plis
 cp "Sources/KansoDictate/Resources/AppIcon.icns" "${BUNDLE_DIR}/Contents/Resources/AppIcon.icns"
 cp "ThirdPartyLicenses/CactusCompute-LICENSE.txt" "${BUNDLE_DIR}/Contents/Resources/CactusCompute-LICENSE.txt"
 cp "ThirdPartyLicenses/CactusCompute-NOTICE.txt" "${BUNDLE_DIR}/Contents/Resources/CactusCompute-NOTICE.txt"
+cp "ThirdPartyLicenses/ARBO-whistle-id-NOTICE.txt" "${BUNDLE_DIR}/Contents/Resources/"
 cp ThirdPartyLicenses/PeelListen-*.txt "${BUNDLE_DIR}/Contents/Resources/"
 cp .build/sherpa-onnx/lib/*.dylib "${BUNDLE_DIR}/Contents/Frameworks/"
 
