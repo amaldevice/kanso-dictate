@@ -659,7 +659,7 @@ private func testElevenLabsLiveRecordedCommitsReconstructExactly() async throws 
 
     transport.deliver(elCommittedMessage("Turn off the"))
     transport.deliver(elPartialMessage("lights pleas"))
-    _ = await elPollPeek(session) { $0.committedDelta == "Turn off the" }
+    _ = await elPollPeek(session) { $0.committedDelta == "Turn off the" && $0.pendingText == "lights pleas" }
     step = try await session.process(chunk: [0.1])
     assert(step.committedDelta == "Turn off the", "First commit mismatch: [\(step.committedDelta)]")
     assert(step.pendingText == "lights pleas", "Next-segment partial must stay pending, got [\(step.pendingText)]")
