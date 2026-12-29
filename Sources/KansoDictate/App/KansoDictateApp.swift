@@ -67,13 +67,11 @@ public final class WindowManager: ObservableObject {
 
 @MainActor
 public final class HotkeyStatus: ObservableObject {
-    @Published public var isAccessibilityGranted = EventTapManager.isAccessibilityTrusted(prompt: false)
-    @Published public var isInputMonitoringGranted = EventTapManager.isInputMonitoringAllowed()
-    public var isActive: Bool { isAccessibilityGranted && isInputMonitoringGranted }
+    @Published public private(set) var permissions = PermissionStatus.live()
+    public var isActive: Bool { permissions.isAccessibilityGranted && permissions.isInputMonitoringGranted }
     public init() {}
     public func refresh() {
-        isAccessibilityGranted = EventTapManager.isAccessibilityTrusted(prompt: false)
-        isInputMonitoringGranted = EventTapManager.isInputMonitoringAllowed()
+        permissions = PermissionStatus.live()
     }
 }
 
@@ -166,7 +164,7 @@ public struct KansoDictateApp: App {
                 .font(.caption)
                 .foregroundColor(.secondary)
             if !hotkeyStatus.isActive {
-                Text(hotkeyStatus.isInputMonitoringGranted
+                Text(hotkeyStatus.permissions.isInputMonitoringGranted
                      ? "⚠️ \(hotkeyService.trigger.displayName) hotkey OFF — grant Accessibility in Settings"
                      : "⚠️ \(hotkeyService.trigger.displayName) hotkey OFF — grant Input Monitoring in Settings")
                     .font(.caption)

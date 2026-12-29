@@ -167,11 +167,12 @@ public final class RevAISTTEngine: SpeechToTextEngine, @unchecked Sendable {
     private func parseErrorMessage(from data: Data, statusCode: Int) -> String {
         struct Detail: Decodable { let message: String? }
         struct Wrapper: Decodable { let title: String?; let detail: Detail?; let message: String? }
-        if let decoded = try? JSONDecoder().decode(Wrapper.self, from: data) {
-            for msg in [decoded.detail?.message, decoded.title, decoded.message] { if let msg, !msg.isEmpty { return msg } }
-        }
-        if let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
-        return "Unknown error (HTTP \(statusCode))"
+        let decoded = try? JSONDecoder().decode(Wrapper.self, from: data)
+        return HTTPErrorMessage.firstAvailable(
+            [decoded?.detail?.message, decoded?.title, decoded?.message],
+            body: data,
+            statusCode: statusCode
+        )
     }
 
     private func parseJobID(from data: Data) throws -> String {
