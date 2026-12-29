@@ -744,9 +744,10 @@ public final class WhistleEngine: SpeechToTextEngine, Sendable {
         }
 
         let start = Date()
+        let requestedLanguage = config.variant.resolvedLanguage(language ?? config.language)
         let output = try await actor.transcribe(
             audioSamples: samples,
-            language: config.variant.resolvedLanguage(language ?? config.language),
+            language: requestedLanguage,
             keywords: config.keywords,
             config: config
         )
@@ -756,6 +757,7 @@ public final class WhistleEngine: SpeechToTextEngine, Sendable {
             text: output.text,
             durationSeconds: elapsed,
             engineIdentifier: identifier,
+            language: output.language ?? requestedLanguage,
             timestamp: Date()
         )
     }

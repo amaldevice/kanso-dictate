@@ -137,7 +137,7 @@ public final class ElevenLabsSTTEngine: SpeechToTextEngine, @unchecked Sendable 
         guard (200...299).contains(httpResponse.statusCode) else {
             throw mapHTTPError(statusCode: httpResponse.statusCode, serverMessage: parseErrorMessage(from: data, statusCode: httpResponse.statusCode))
         }
-        return try parseSuccessResponse(from: data, fallbackDuration: CFAbsoluteTimeGetCurrent() - startTime)
+        return try parseSuccessResponse(from: data, fallbackDuration: CFAbsoluteTimeGetCurrent() - startTime, language: language)
     }
 
     private func mapHTTPError(statusCode: Int, serverMessage: String) -> STTError {
@@ -153,15 +153,16 @@ public final class ElevenLabsSTTEngine: SpeechToTextEngine, @unchecked Sendable 
     private func parseErrorMessage(from data: Data, statusCode: Int) -> String {
         struct Detail: Decodable { let message: String? }
         struct Wrapper: Decodable { let detail: Detail?; let message: String?; let error: String? }
-        if let decoded = try? JSONDecoder().decode(Wrapper.self, from: data) {
-            for msg in [decoded.detail?.message, decoded.message, decoded.error] { if let msg, !msg.isEmpty { return msg } }
-        }
-        if let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
-        return "Unknown error (HTTP \(statusCode))"
+        let decoded = try? JSONDecoder().decode(Wrapper.self, from: data)
+        return HTTPErrorMessage.firstAvailable(
+            [decoded?.detail?.message, decoded?.message, decoded?.error],
+            body: data,
+            statusCode: statusCode
+        )
     }
 
-    private func parseSuccessResponse(from data: Data, fallbackDuration: Double) throws -> TranscriptionResult {
-        struct ScribeResponse: Decodable { let text: String?; let duration: Double?; let duration_seconds: Double? }
+    private func parseSuccessResponse(from data: Data, fallbackDuration: Double, language: String?) throws -> TranscriptionResult {
+        struct ScribeResponse: Decodable { let text: String?; let duration: Double?; let duration_seconds: Double?; let language_code: String? }
         do {
             let decoded = try JSONDecoder().decode(ScribeResponse.self, from: data)
             guard let raw = decoded.text else { throw STTError.decodingError("Scribe response missing text.") }
@@ -169,6 +170,7 @@ public final class ElevenLabsSTTEngine: SpeechToTextEngine, @unchecked Sendable 
                 text: raw.trimmingCharacters(in: .whitespacesAndNewlines),
                 durationSeconds: decoded.duration ?? decoded.duration_seconds ?? fallbackDuration,
                 engineIdentifier: identifier,
+                language: decoded.language_code.map { $0 == "eng" ? "en" : $0 } ?? language,
                 timestamp: Date()
             )
         } catch let err as STTError { throw err } catch { throw STTError.decodingError(error.localizedDescription) }

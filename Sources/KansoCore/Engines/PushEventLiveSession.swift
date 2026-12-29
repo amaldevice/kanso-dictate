@@ -231,13 +231,13 @@ private actor PushEventBridgeState {
         sentThrough >= seq
     }
 
-    /// True when a setup-gated provider's connection + setup
-    /// acknowledgement never completed within `timeout`, measured
-    /// from session start (`startedAt`) as one combined monotonic
-    /// deadline (#72).
-    func setupTimeoutExpired(_ timeout: TimeInterval) -> Bool {
-        guard requiresSetupComplete, !setupCompleteSeen, failure == nil else { return false }
-        return clock() - startedAt > timeout
+    /// True when the connection never completed within `timeout`, measured
+    /// from session start (`startedAt`) as one combined monotonic deadline.
+    /// Setup-gated providers also need the setup acknowledgement (#72);
+    /// for the others only the socket open is bounded.
+    func connectTimeoutExpired(_ timeout: TimeInterval) -> Bool {
+        guard failure == nil, clock() - startedAt > timeout else { return false }
+        return requiresSetupComplete ? !setupCompleteSeen : !socketOpen
     }
 
     func claimFlush() -> Bool {
@@ -499,7 +499,7 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
     public func waitUntilOpen() async throws {
         while true {
             if await state.socketOpen { return }
-            if let error = await setupTimeoutErrorIfExpired() { throw error }
+            if let error = await connectTimeoutErrorIfExpired() { throw error }
             if let error = await state.terminalError { throw error }
             try await Task.sleep(nanoseconds: 5_000_000)
         }
@@ -628,13 +628,15 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
         }
     }
 
-    /// Latches and returns the setup-timeout error when the deadline
-    /// has expired (cancelling the transport so a hung connect/receive
-    /// unblocks); nil otherwise. Shared by `waitUntilOpen` (pre-open
-    /// phase) and `waitUntilSent` (post-open phase) (#72).
-    private func setupTimeoutErrorIfExpired() async -> STTError? {
-        guard await state.setupTimeoutExpired(config.setupTimeout) else { return nil }
-        let error = STTError.networkError("Live setup acknowledgement timed out")
+    /// Latches and returns the connect-timeout error when the deadline
+    /// has expired (cancelling the transport so a hung connect unblocks);
+    /// nil otherwise. Shared by `waitUntilOpen` and `waitUntilSent` (#72).
+    /// A late open after this point is ignored: the failure is latched.
+    private func connectTimeoutErrorIfExpired() async -> STTError? {
+        guard await state.connectTimeoutExpired(config.setupTimeout) else { return nil }
+        let error = STTError.networkError(
+            config.requiresSetupComplete ? "Live setup acknowledgement timed out" : "Live connection timed out"
+        )
         await state.latchFailure(error)
         await cancelTransportIfNeeded()
         return error
@@ -643,7 +645,7 @@ public final class PushEventLiveSession: LiveStreamSession, @unchecked Sendable 
     private func waitUntilSent(_ seq: Int) async throws {
         while true {
             if await state.isSentThrough(seq) { return }
-            if let error = await setupTimeoutErrorIfExpired() { throw error }
+            if let error = await connectTimeoutErrorIfExpired() { throw error }
             if let error = await state.terminalError { throw error }
             try await Task.sleep(nanoseconds: 5_000_000)
         }

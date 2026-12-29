@@ -26,6 +26,7 @@ let testSuites: [(name: String, run: @MainActor () async throws -> Void)] = [
     ("OpenAIRealtimeLive", { try await runOpenAIRealtimeLiveTests() }),
     ("ElevenLabsLive", { try await runElevenLabsLiveTests() }),
     ("RevAILive", { try await runRevAILiveTests() }),
+    ("LanguageReporting", { try await runLanguageReportingTests() }),
 ]
 
 @MainActor

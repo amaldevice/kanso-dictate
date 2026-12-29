@@ -188,7 +188,7 @@ public final class OpenAICompatibleSTTEngine: SpeechToTextEngine, @unchecked Sen
             throw STTError.httpError(statusCode: httpResponse.statusCode, message: errorMsg)
         }
 
-        return try parseSuccessResponse(from: data, fallbackDuration: elapsed)
+        return try parseSuccessResponse(from: data, fallbackDuration: elapsed, language: language)
     }
 
     private func parseErrorMessage(from data: Data, statusCode: Int) -> String {
@@ -215,10 +215,11 @@ public final class OpenAICompatibleSTTEngine: SpeechToTextEngine, @unchecked Sen
         return "Unknown error (HTTP \(statusCode))"
     }
 
-    private func parseSuccessResponse(from data: Data, fallbackDuration: Double) throws -> TranscriptionResult {
+    private func parseSuccessResponse(from data: Data, fallbackDuration: Double, language: String?) throws -> TranscriptionResult {
         struct RawResponse: Decodable {
             let text: String
             let duration: Double?
+            let language: String?
         }
 
         do {
@@ -228,6 +229,7 @@ public final class OpenAICompatibleSTTEngine: SpeechToTextEngine, @unchecked Sen
                 text: trimmedText,
                 durationSeconds: decoded.duration ?? fallbackDuration,
                 engineIdentifier: identifier,
+                language: decoded.language ?? language,
                 timestamp: Date()
             )
         } catch {

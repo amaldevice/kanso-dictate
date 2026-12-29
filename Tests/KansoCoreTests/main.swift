@@ -320,6 +320,60 @@ do {
 }
 print("✔ AudioDataParser sample extraction and empty audio guard verified")
 
+// AudioDataParser RIFF chunk walking
+func riffChunk(_ id: String, _ payload: [UInt8], declaredLength: UInt32? = nil) -> [UInt8] {
+    var chunk = Array(id.utf8)
+    chunk += withUnsafeBytes(of: (declaredLength ?? UInt32(payload.count)).littleEndian) { Array($0) }
+    chunk += payload
+    if payload.count % 2 == 1 { chunk.append(0) }
+    return chunk
+}
+func riffFile(_ chunks: [UInt8]) -> Data {
+    Data(Array("RIFF".utf8) + [0, 0, 0, 0] + Array("WAVE".utf8) + chunks)
+}
+func int16Bytes(_ values: [Int16]) -> [UInt8] {
+    values.flatMap { withUnsafeBytes(of: $0.littleEndian) { Array($0) } }
+}
+let fmtChunk = riffChunk("fmt ", [UInt8](repeating: 0, count: 16))
+let halfScale: [Int16] = [16384, -16384]
+let expectedHalfScale: [Float] = [0.5, -0.5]
+
+let listWithSamples = riffChunk("LIST", int16Bytes([32767, 32767, 32767]))
+let trailingList = riffFile(fmtChunk + riffChunk("data", int16Bytes(halfScale)) + listWithSamples)
+let trailingListSamples = try AudioDataParser.extractFloatSamples(from: trailingList)
+assert(trailingListSamples == expectedHalfScale, "Trailing LIST chunk must not be read as audio: \(trailingListSamples)")
+
+let oddLIST = riffChunk("LIST", [1, 2, 3, 4, 5])
+let listBeforeData = riffFile(fmtChunk + oddLIST + riffChunk("data", int16Bytes(halfScale)))
+let listBeforeDataSamples = try AudioDataParser.extractFloatSamples(from: listBeforeData)
+assert(listBeforeDataSamples == expectedHalfScale, "Odd-sized LIST before data must be skipped with its padding: \(listBeforeDataSamples)")
+
+let dataBytesInsideList = riffChunk("LIST", Array("data".utf8) + [4, 0, 0, 0] + int16Bytes([4660]))
+let dataInsideChunk = riffFile(fmtChunk + dataBytesInsideList + riffChunk("data", int16Bytes(halfScale)))
+let dataInsideChunkSamples = try AudioDataParser.extractFloatSamples(from: dataInsideChunk)
+assert(dataInsideChunkSamples == expectedHalfScale, "The bytes \"data\" inside another chunk must not be taken as the data chunk: \(dataInsideChunkSamples)")
+
+let oversized = riffFile(fmtChunk + riffChunk("data", int16Bytes(halfScale), declaredLength: 1_000_000))
+let oversizedSamples = try AudioDataParser.extractFloatSamples(from: oversized)
+assert(oversizedSamples == expectedHalfScale, "Declared length past the end must use the bytes that exist: \(oversizedSamples)")
+
+for streamingLength: UInt32 in [0, 0xFFFF_FFFF] {
+    let streaming = riffFile(fmtChunk + riffChunk("data", int16Bytes(halfScale), declaredLength: streamingLength))
+    let streamingSamples = try AudioDataParser.extractFloatSamples(from: streaming)
+    assert(streamingSamples == expectedHalfScale, "Streaming length \(streamingLength) must read to the end: \(streamingSamples)")
+}
+
+let truncatedChunkHeader = riffFile(fmtChunk + Array("dat".utf8))
+let truncatedChunkSamples = try AudioDataParser.extractFloatSamples(from: truncatedChunkHeader)
+assert(truncatedChunkSamples.isEmpty, "Truncated chunk header must not crash")
+let truncatedFmtHeader = Data(Array("RIFF".utf8) + [0, 0, 0, 0] + Array("WAVE".utf8) + Array("fmt ".utf8) + [16, 0])
+let truncatedFmtSamples = try AudioDataParser.extractFloatSamples(from: truncatedFmtHeader)
+assert(truncatedFmtSamples.isEmpty, "Truncated fmt header must not crash")
+let truncatedDataLength = riffFile(fmtChunk + Array("data".utf8) + [2, 0])
+let truncatedLengthSamples = try AudioDataParser.extractFloatSamples(from: truncatedDataLength)
+assert(truncatedLengthSamples.isEmpty, "Truncated data length must not crash")
+print("✔ AudioDataParser RIFF chunk walking verified")
+
 // Test 18: WhisperTranscriptionActor Uninitialized Invariant
 let isolatedActor = WhisperTranscriptionActor()
 let actorReady = await isolatedActor.isReady
@@ -2011,8 +2065,9 @@ func testRevAISuccess() async throws {
             return (geminiHTTPResponse(url: request.url!, status: 200), Data("  halo dunia  ".utf8))
         }
     }
-    let res = try await engine.transcribe(audioData: revaiAudio, language: "en", prompt: nil)
+    let res = try await engine.transcribe(audioData: revaiAudio, language: nil, prompt: nil)
     assert(res.text == "halo dunia", "Trim mismatch: [\(res.text)]")
+    assert(res.language == "en", "Rev.ai transcribes as English when no language is sent")
     assert(res.durationSeconds >= 0, "Fallback duration must be measured")
     assert(res.engineIdentifier == "revai.reverb", "Engine badge mismatch")
     assert(StubURLProtocol.requestCount == 3, "Must make submit + poll + transcript calls")

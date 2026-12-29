@@ -425,6 +425,7 @@ public final class PeelListenEngine: SpeechToTextEngine, LiveStreamingEngine, Se
             text: text,
             durationSeconds: Date().timeIntervalSince(start),
             engineIdentifier: identifier,
+            language: "en",
             timestamp: Date()
         )
     }

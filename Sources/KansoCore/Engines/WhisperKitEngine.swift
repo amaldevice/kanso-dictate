@@ -79,16 +79,9 @@ public enum AudioDataParser {
         }
 
         // Detect RIFF/WAVE container
-        if data.count >= 44,
-           let riff = String(data: data.subdata(in: 0..<4), encoding: .utf8), riff == "RIFF",
-           let wave = String(data: data.subdata(in: 8..<12), encoding: .utf8), wave == "WAVE" {
-            // Locate "data" chunk
-            if let dataRange = data.range(of: Data("data".utf8)) {
-                let payloadStart = dataRange.upperBound + 4 // 4 bytes of chunk length
-                if payloadStart < data.count {
-                    let pcmData = data.subdata(in: payloadStart..<data.count)
-                    return convertInt16ToFloatNormalized(pcmData: pcmData)
-                }
+        if data.count >= 12, data.starts(with: Array("RIFF".utf8)), data[8..<12].elementsEqual(Array("WAVE".utf8)) {
+            if let pcmData = riffDataChunkPayload(data) {
+                return convertInt16ToFloatNormalized(pcmData: pcmData)
             }
             // Fallback to standard 44-byte RIFF header
             if data.count > 44 {
@@ -100,6 +93,33 @@ public enum AudioDataParser {
 
         // Raw 16-bit PCM bytes
         return convertInt16ToFloatNormalized(pcmData: data)
+    }
+
+    /// Walks the RIFF chunks after the WAVE tag and returns the `data` payload.
+    /// A declared length that is 0, 0xFFFFFFFF or past the end of the input (streaming writers,
+    /// truncated files) reads to the end of the input instead.
+    private static func riffDataChunkPayload(_ data: Data) -> Data? {
+        let bytes = Array(data)
+        func littleEndianUInt32(at offset: Int) -> Int {
+            Int(bytes[offset]) | Int(bytes[offset + 1]) << 8 | Int(bytes[offset + 2]) << 16 | Int(bytes[offset + 3]) << 24
+        }
+
+        var offset = 12
+        while offset + 8 <= bytes.count {
+            let isDataChunk = bytes[offset..<offset + 4].elementsEqual(Array("data".utf8))
+            let declaredLength = littleEndianUInt32(at: offset + 4)
+            let payloadStart = offset + 8
+            if isDataChunk {
+                let available = bytes.count - payloadStart
+                let length = (declaredLength == 0 || declaredLength == 0xFFFF_FFFF || declaredLength > available)
+                    ? available
+                    : declaredLength
+                return Data(bytes[payloadStart..<payloadStart + length])
+            }
+            // RIFF chunks are word-aligned: odd-sized chunks carry one padding byte.
+            offset = payloadStart + declaredLength + (declaredLength & 1)
+        }
+        return nil
     }
 
     /// Converts 16-bit signed integer linear PCM bytes into normalized [-1.0, 1.0] Float samples.
@@ -117,13 +137,24 @@ public enum AudioDataParser {
     }
 }
 
+/// Text of one WhisperKit run and the language it was decoded in.
+public struct WhisperTranscript: Sendable, Equatable {
+    public let text: String
+    public let language: String?
+
+    public init(text: String, language: String? = nil) {
+        self.text = text
+        self.language = language
+    }
+}
+
 /// Minimal runtime seam representing a loaded WhisperKit instance for transcription and unloading.
 public protocol WhisperRuntime: Sendable {
     func transcribe(
         audioSamples: [Float],
         language: String?,
         prompt: String?
-    ) async throws -> String
+    ) async throws -> WhisperTranscript
 
     func unloadModels() async
 }
@@ -154,7 +185,7 @@ private final class WhisperKitRuntime: WhisperRuntime, @unchecked Sendable {
         audioSamples: [Float],
         language: String?,
         prompt: String?
-    ) async throws -> String {
+    ) async throws -> WhisperTranscript {
         var decodeOptions = whisperDecodingOptions(language: language)
         if let prompt = prompt, let tokenizer = kit.tokenizer {
             decodeOptions.promptTokens = tokenizer.encode(text: prompt)
@@ -165,10 +196,11 @@ private final class WhisperKitRuntime: WhisperRuntime, @unchecked Sendable {
             decodeOptions: decodeOptions
         )
 
-        return results
+        let text = results
             .map { $0.text }
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        return WhisperTranscript(text: text, language: results.first?.language)
     }
 
     func unloadModels() async {
@@ -281,7 +313,7 @@ public actor WhisperTranscriptionActor {
         audioSamples: [Float],
         language: String? = nil,
         prompt: String? = nil
-    ) async throws -> String {
+    ) async throws -> WhisperTranscript {
         let runtime: any WhisperRuntime
         switch state {
         case .uninitialized:
@@ -296,7 +328,7 @@ public actor WhisperTranscriptionActor {
             runtime = loadedRuntime
         }
 
-        guard !audioSamples.isEmpty else { return "" }
+        guard !audioSamples.isEmpty else { return WhisperTranscript(text: "") }
 
         return try await runtime.transcribe(
             audioSamples: audioSamples,
@@ -377,7 +409,7 @@ public final class WhisperKitEngine: SpeechToTextEngine, Sendable {
         }
 
         let start = Date()
-        let text = try await actor.transcribe(
+        let transcript = try await actor.transcribe(
             audioSamples: samples,
             language: language,
             prompt: prompt
@@ -385,9 +417,10 @@ public final class WhisperKitEngine: SpeechToTextEngine, Sendable {
         let elapsed = Date().timeIntervalSince(start)
 
         return TranscriptionResult(
-            text: text,
+            text: transcript.text,
             durationSeconds: elapsed,
             engineIdentifier: identifier,
+            language: language ?? transcript.language,
             timestamp: Date()
         )
     }

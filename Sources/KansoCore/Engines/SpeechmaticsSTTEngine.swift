@@ -157,7 +157,7 @@ public final class SpeechmaticsSTTEngine: SpeechToTextEngine, @unchecked Sendabl
             },
             fetch: { jobID, _ in
                 let transcriptData = try await send(try self.buildTranscriptRequest(jobID: jobID))
-                return try self.parseTranscript(from: transcriptData, fallbackDuration: CFAbsoluteTimeGetCurrent() - startTime)
+                return try self.parseTranscript(from: transcriptData, fallbackDuration: CFAbsoluteTimeGetCurrent() - startTime, language: language)
             },
             timeoutError: { attempts in
                 STTError.networkError("Speechmatics transcription timed out after \(attempts) polls.")
@@ -177,11 +177,12 @@ public final class SpeechmaticsSTTEngine: SpeechToTextEngine, @unchecked Sendabl
 
     private func parseErrorMessage(from data: Data, statusCode: Int) -> String {
         struct Wrapper: Decodable { let error: String?; let message: String?; let detail: String? }
-        if let decoded = try? JSONDecoder().decode(Wrapper.self, from: data) {
-            for msg in [decoded.error, decoded.message, decoded.detail] { if let msg, !msg.isEmpty { return msg } }
-        }
-        if let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
-        return "Unknown error (HTTP \(statusCode))"
+        let decoded = try? JSONDecoder().decode(Wrapper.self, from: data)
+        return HTTPErrorMessage.firstAvailable(
+            [decoded?.error, decoded?.message, decoded?.detail],
+            body: data,
+            statusCode: statusCode
+        )
     }
 
     private func parseJobID(from data: Data) throws -> String {
@@ -208,17 +209,17 @@ public final class SpeechmaticsSTTEngine: SpeechToTextEngine, @unchecked Sendabl
         } catch let err as STTError { throw err } catch { throw STTError.decodingError(error.localizedDescription) }
     }
 
-    private func parseTranscript(from data: Data, fallbackDuration: Double) throws -> TranscriptionResult {
+    private func parseTranscript(from data: Data, fallbackDuration: Double, language: String?) throws -> TranscriptionResult {
         struct TranscriptResponse: Decodable { let content: String?; let transcript: String?; let text: String?; let duration: Double? }
         do {
             if let decoded = try? JSONDecoder().decode(TranscriptResponse.self, from: data),
                let raw = decoded.content ?? decoded.transcript ?? decoded.text {
-                return TranscriptionResult(text: raw.trimmingCharacters(in: .whitespacesAndNewlines), durationSeconds: decoded.duration ?? fallbackDuration, engineIdentifier: identifier, timestamp: Date())
+                return TranscriptionResult(text: raw.trimmingCharacters(in: .whitespacesAndNewlines), durationSeconds: decoded.duration ?? fallbackDuration, engineIdentifier: identifier, language: language, timestamp: Date())
             }
             guard let raw = String(data: data, encoding: .utf8), !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw STTError.decodingError("Transcript response missing content.")
             }
-            return TranscriptionResult(text: raw.trimmingCharacters(in: .whitespacesAndNewlines), durationSeconds: fallbackDuration, engineIdentifier: identifier, timestamp: Date())
+            return TranscriptionResult(text: raw.trimmingCharacters(in: .whitespacesAndNewlines), durationSeconds: fallbackDuration, engineIdentifier: identifier, language: language, timestamp: Date())
         } catch let err as STTError { throw err } catch { throw STTError.decodingError(error.localizedDescription) }
     }
 }
@@ -233,11 +234,6 @@ extension SpeechmaticsSTTEngine: LiveStreamingEngine {
     /// Realtime WebSocket endpoint (Speechmatics routes each connection
     /// to the nearest region).
     public static let baseLiveURL = URL(string: "wss://global.rt.speechmatics.com/v2")!
-
-    /// Legacy static form of the graceful end-of-audio signal, without
-    /// a sequence number. Retained as public API (#74); the live path
-    /// uses `makeEndOfStreamMessage(lastSeqNo:)` below.
-    public static let endOfStreamMessage = "{\"message\":\"EndOfStream\"}"
 
     /// Speechmatics' graceful end-of-audio signal: sent on release; the
     /// server flushes remaining finals and answers `EndOfTranscript`,

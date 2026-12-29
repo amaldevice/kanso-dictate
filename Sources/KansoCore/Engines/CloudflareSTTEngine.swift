@@ -152,7 +152,7 @@ public final class CloudflareSTTEngine: SpeechToTextEngine, @unchecked Sendable 
             throw mapHTTPError(statusCode: httpResponse.statusCode, serverMessage: parseErrorMessage(from: data, statusCode: httpResponse.statusCode))
         }
         let elapsed = CFAbsoluteTimeGetCurrent() - startTime
-        return try parseSuccessResponse(from: data, fallbackDuration: elapsed)
+        return try parseSuccessResponse(from: data, fallbackDuration: elapsed, language: language)
     }
 
     private func mapHTTPError(statusCode: Int, serverMessage: String) -> STTError {
@@ -179,19 +179,15 @@ public final class CloudflareSTTEngine: SpeechToTextEngine, @unchecked Sendable 
             let error: String?
             let message: String?
         }
-        if let decoded = try? JSONDecoder().decode(Wrapper.self, from: data) {
-            if let msg = decoded.errors?.compactMap(\.message).first, !msg.isEmpty { return msg }
-            for msg in [decoded.error, decoded.message] {
-                if let msg, !msg.isEmpty { return msg }
-            }
-        }
-        if let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return text
-        }
-        return "Unknown error (HTTP \(statusCode))"
+        let decoded = try? JSONDecoder().decode(Wrapper.self, from: data)
+        return HTTPErrorMessage.firstAvailable(
+            [decoded?.errors?.compactMap(\.message).first, decoded?.error, decoded?.message],
+            body: data,
+            statusCode: statusCode
+        )
     }
 
-    private func parseSuccessResponse(from data: Data, fallbackDuration: Double) throws -> TranscriptionResult {
+    private func parseSuccessResponse(from data: Data, fallbackDuration: Double, language: String?) throws -> TranscriptionResult {
         struct Inner: Decodable {
             let text: String?
             let duration: Double?
@@ -228,6 +224,7 @@ public final class CloudflareSTTEngine: SpeechToTextEngine, @unchecked Sendable 
                 text: raw.trimmingCharacters(in: .whitespacesAndNewlines),
                 durationSeconds: decoded.result?.duration ?? decoded.duration ?? fallbackDuration,
                 engineIdentifier: identifier,
+                language: language,
                 timestamp: Date()
             )
         } catch let err as STTError {

@@ -167,6 +167,7 @@ public final class AssemblyAISTTEngine: SpeechToTextEngine, @unchecked Sendable 
         struct CompletedPayload: Sendable {
             let text: String
             let duration: Double?
+            let language: String?
         }
 
         let startTime = CFAbsoluteTimeGetCurrent()
@@ -190,7 +191,7 @@ public final class AssemblyAISTTEngine: SpeechToTextEngine, @unchecked Sendable 
             poll: { transcriptID -> BatchJobPollOutcome<CompletedPayload> in
                 let pollData = try await send(try self.buildPollRequest(transcriptID: transcriptID))
                 if let done = try self.parsePollResult(from: pollData) {
-                    return .ready(CompletedPayload(text: done.text, duration: done.duration))
+                    return .ready(CompletedPayload(text: done.text, duration: done.duration, language: done.language ?? language))
                 }
                 return .pending
             },
@@ -199,6 +200,7 @@ public final class AssemblyAISTTEngine: SpeechToTextEngine, @unchecked Sendable 
                     text: payload.text,
                     durationSeconds: payload.duration ?? (CFAbsoluteTimeGetCurrent() - startTime),
                     engineIdentifier: self.identifier,
+                    language: payload.language,
                     timestamp: Date()
                 )
             },
@@ -220,11 +222,8 @@ public final class AssemblyAISTTEngine: SpeechToTextEngine, @unchecked Sendable 
 
     private func parseErrorMessage(from data: Data, statusCode: Int) -> String {
         struct Wrapper: Decodable { let error: String?; let message: String? }
-        if let decoded = try? JSONDecoder().decode(Wrapper.self, from: data) {
-            for msg in [decoded.error, decoded.message] { if let msg, !msg.isEmpty { return msg } }
-        }
-        if let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
-        return "Unknown error (HTTP \(statusCode))"
+        let decoded = try? JSONDecoder().decode(Wrapper.self, from: data)
+        return HTTPErrorMessage.firstAvailable([decoded?.error, decoded?.message], body: data, statusCode: statusCode)
     }
 
     private func parseUploadURL(from data: Data) throws -> String {
@@ -248,14 +247,14 @@ public final class AssemblyAISTTEngine: SpeechToTextEngine, @unchecked Sendable 
     }
 
     /// Returns the completed result, nil while queued/processing; throws on error status.
-    private func parsePollResult(from data: Data) throws -> (text: String, duration: Double?)? {
-        struct PollResponse: Decodable { let status: String?; let text: String?; let audio_duration: Double?; let error: String? }
+    private func parsePollResult(from data: Data) throws -> (text: String, duration: Double?, language: String?)? {
+        struct PollResponse: Decodable { let status: String?; let text: String?; let audio_duration: Double?; let error: String?; let language_code: String? }
         do {
             let decoded = try JSONDecoder().decode(PollResponse.self, from: data)
             switch decoded.status {
             case "completed":
                 guard let raw = decoded.text else { throw STTError.decodingError("Completed transcript missing text.") }
-                return (raw.trimmingCharacters(in: .whitespacesAndNewlines), decoded.audio_duration)
+                return (raw.trimmingCharacters(in: .whitespacesAndNewlines), decoded.audio_duration, decoded.language_code)
             case "error": throw STTError.httpError(statusCode: 500, message: "AssemblyAI transcription failed: \(decoded.error ?? "unknown error")")
             default: return nil
             }
