@@ -55,6 +55,16 @@ let package = Package(
                 .enableUpcomingFeature("StrictConcurrency")
             ]
         ),
+        // Compares local Indonesian models on your own recordings; see
+        // Benchmarks/README.md. Never part of the app.
+        .executableTarget(
+            name: "KansoBenchmark",
+            dependencies: ["KansoCore", "CSherpaOnnx"],
+            path: "Benchmarks/KansoBenchmark",
+            swiftSettings: [
+                .enableUpcomingFeature("StrictConcurrency")
+            ]
+        ),
         .executableTarget(
             name: "KansoCoreTests",
             dependencies: ["KansoCore"],

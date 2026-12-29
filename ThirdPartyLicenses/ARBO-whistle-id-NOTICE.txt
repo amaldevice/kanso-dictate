@@ -1,0 +1,9 @@
+Kanso Dictate can download the following model under the Apache License,
+Version 2.0 (full text in CactusCompute-LICENSE.txt):
+
+- Whistle Indonesian speech model weights (whistle-id-v7-soup50.cact,
+  29.35 MB, downloaded on first use from arbo-team/arbo-asr-id on Hugging
+  Face), revision 9a16f5191f1bcbb44bccbd46dfb08fb392a612ee, by ARBO Team.
+  A fine-tune of Whistle by Cactus Compute, Inc.
+
+The license is the one stated in the model card's metadata.

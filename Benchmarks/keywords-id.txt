@@ -1,0 +1,8 @@
+GitHub
+Kanso
+Figma
+PostgreSQL
+staging
+deployment
+clipboard
+debugging
