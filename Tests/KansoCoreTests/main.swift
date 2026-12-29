@@ -2005,8 +2005,9 @@ func testRevAISuccess() async throws {
             return (geminiHTTPResponse(url: request.url!, status: 200), Data("  halo dunia  ".utf8))
         }
     }
-    let res = try await engine.transcribe(audioData: revaiAudio, language: "en", prompt: nil)
+    let res = try await engine.transcribe(audioData: revaiAudio, language: nil, prompt: nil)
     assert(res.text == "halo dunia", "Trim mismatch: [\(res.text)]")
+    assert(res.language == "en", "Rev.ai transcribes as English when no language is sent")
     assert(res.durationSeconds >= 0, "Fallback duration must be measured")
     assert(res.engineIdentifier == "revai.reverb", "Engine badge mismatch")
     assert(StubURLProtocol.requestCount == 3, "Must make submit + poll + transcript calls")

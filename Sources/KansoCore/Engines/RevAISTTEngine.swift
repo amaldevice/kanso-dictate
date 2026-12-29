@@ -146,7 +146,7 @@ public final class RevAISTTEngine: SpeechToTextEngine, @unchecked Sendable {
             },
             fetch: { jobID, _ in
                 let transcriptData = try await send(try self.buildTranscriptRequest(jobID: jobID))
-                return try self.parseTranscript(from: transcriptData, fallbackDuration: CFAbsoluteTimeGetCurrent() - startTime, language: language)
+                return try self.parseTranscript(from: transcriptData, fallbackDuration: CFAbsoluteTimeGetCurrent() - startTime, language: Self.resolvedStreamLanguage(language) ?? "en") // Rev.ai's documented default
             },
             timeoutError: { attempts in
                 STTError.networkError("Rev.ai transcription timed out after \(attempts) polls.")
