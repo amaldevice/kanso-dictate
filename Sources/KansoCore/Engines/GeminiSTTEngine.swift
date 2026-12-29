@@ -166,7 +166,7 @@ public final class GeminiSTTEngine: SpeechToTextEngine, @unchecked Sendable {
                     }
                     throw mapped
                 }
-                return try parseSuccessResponse(from: data, fallbackDuration: CFAbsoluteTimeGetCurrent() - startTime)
+                return try parseSuccessResponse(from: data, fallbackDuration: CFAbsoluteTimeGetCurrent() - startTime, language: language)
             } catch let err as STTError {
                 throw err
             } catch {
@@ -213,7 +213,7 @@ public final class GeminiSTTEngine: SpeechToTextEngine, @unchecked Sendable {
         return "Unknown error (HTTP \(statusCode))"
     }
 
-    private func parseSuccessResponse(from data: Data, fallbackDuration: Double) throws -> TranscriptionResult {
+    private func parseSuccessResponse(from data: Data, fallbackDuration: Double, language: String?) throws -> TranscriptionResult {
         struct Part: Decodable {
             let text: String?
         }
@@ -240,6 +240,7 @@ public final class GeminiSTTEngine: SpeechToTextEngine, @unchecked Sendable {
                     text: "",
                     durationSeconds: fallbackDuration,
                     engineIdentifier: identifier,
+                    language: language,
                     timestamp: Date()
                 )
             }
@@ -248,6 +249,7 @@ public final class GeminiSTTEngine: SpeechToTextEngine, @unchecked Sendable {
                 text: raw.trimmingCharacters(in: .whitespacesAndNewlines),
                 durationSeconds: fallbackDuration,
                 engineIdentifier: identifier,
+                language: language,
                 timestamp: Date()
             )
         } catch {

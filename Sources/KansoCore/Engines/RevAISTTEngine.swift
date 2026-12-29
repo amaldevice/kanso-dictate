@@ -146,7 +146,7 @@ public final class RevAISTTEngine: SpeechToTextEngine, @unchecked Sendable {
             },
             fetch: { jobID, _ in
                 let transcriptData = try await send(try self.buildTranscriptRequest(jobID: jobID))
-                return try self.parseTranscript(from: transcriptData, fallbackDuration: CFAbsoluteTimeGetCurrent() - startTime)
+                return try self.parseTranscript(from: transcriptData, fallbackDuration: CFAbsoluteTimeGetCurrent() - startTime, language: Self.resolvedStreamLanguage(language) ?? "en") // Rev.ai's documented default
             },
             timeoutError: { attempts in
                 STTError.networkError("Rev.ai transcription timed out after \(attempts) polls.")
@@ -197,16 +197,16 @@ public final class RevAISTTEngine: SpeechToTextEngine, @unchecked Sendable {
         } catch let err as STTError { throw err } catch { throw STTError.decodingError(error.localizedDescription) }
     }
 
-    private func parseTranscript(from data: Data, fallbackDuration: Double) throws -> TranscriptionResult {
+    private func parseTranscript(from data: Data, fallbackDuration: Double, language: String?) throws -> TranscriptionResult {
         struct TranscriptResponse: Decodable { let text: String? }
         do {
             if let decoded = try? JSONDecoder().decode(TranscriptResponse.self, from: data), let raw = decoded.text {
-                return TranscriptionResult(text: raw.trimmingCharacters(in: .whitespacesAndNewlines), durationSeconds: fallbackDuration, engineIdentifier: identifier, timestamp: Date())
+                return TranscriptionResult(text: raw.trimmingCharacters(in: .whitespacesAndNewlines), durationSeconds: fallbackDuration, engineIdentifier: identifier, language: language, timestamp: Date())
             }
             guard let raw = String(data: data, encoding: .utf8), !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw STTError.decodingError("Transcript response missing text.")
             }
-            return TranscriptionResult(text: raw.trimmingCharacters(in: .whitespacesAndNewlines), durationSeconds: fallbackDuration, engineIdentifier: identifier, timestamp: Date())
+            return TranscriptionResult(text: raw.trimmingCharacters(in: .whitespacesAndNewlines), durationSeconds: fallbackDuration, engineIdentifier: identifier, language: language, timestamp: Date())
         } catch let err as STTError { throw err } catch { throw STTError.decodingError(error.localizedDescription) }
     }
 }

@@ -27,9 +27,9 @@ private final class MockWhisperRuntime: WhisperRuntime, @unchecked Sendable {
         audioSamples: [Float],
         language: String?,
         prompt: String?
-    ) async throws -> String {
+    ) async throws -> WhisperTranscript {
         lock.withLock { _transcribeCount += 1 }
-        return transcript
+        return WhisperTranscript(text: transcript, language: "en")
     }
 
     func unloadModels() async {
@@ -131,7 +131,7 @@ private func testBasicLifecycleAndUnload() async throws {
     let readyAfterInit = await actor.isReady
     assert(readyAfterInit, "Actor must be ready after initialize()")
 
-    let text = try await actor.transcribe(audioSamples: [0.1, 0.2])
+    let text = try await actor.transcribe(audioSamples: [0.1, 0.2]).text
     assert(text == "hello world", "Expected mock transcript, got \(text)")
     assert(runtime.transcribeCount == 1, "Runtime transcribe should be called once")
 
@@ -169,7 +169,7 @@ private func testConcurrentInitializeAndTranscribeCoalescing() async throws {
 
     let caller3Finished = LockedBox(false)
     let caller3 = Task { () -> String in
-        let text = try await actor.transcribe(audioSamples: [0.1, 0.2])
+        let text = try await actor.transcribe(audioSamples: [0.1, 0.2]).text
         caller3Finished.withLock { $0 = true }
         return text
     }
@@ -229,6 +229,7 @@ private func testWhisperKitEngineConcurrentTranscribeCoalescing() async throws {
     let r3 = try await t3.value
 
     let loadsAfterFinish = await gate.currentLoadCount()
+    assert(r1.language == "en", "The detected language must reach the result, got \(String(describing: r1.language))")
     assert(r1.text == "engine transcript")
     assert(r2.text == "engine transcript")
     assert(r3.text == "engine transcript")
@@ -251,7 +252,7 @@ private func testSharedErrorPropagationAndRecovery() async throws {
         try await actor.initialize(config: WhisperKitConfig())
     }
     let transcribeCaller = Task {
-        try await actor.transcribe(audioSamples: [0.1, 0.2])
+        try await actor.transcribe(audioSamples: [0.1, 0.2]).text
     }
 
     try await Task.sleep(nanoseconds: 25_000_000)
@@ -295,7 +296,7 @@ private func testSharedErrorPropagationAndRecovery() async throws {
 
     let readyAfterRecovery = await actor.isReady
     assert(readyAfterRecovery, "Actor must recover and become ready on subsequent initialize()")
-    let recoveredText = try await actor.transcribe(audioSamples: [0.1, 0.2])
+    let recoveredText = try await actor.transcribe(audioSamples: [0.1, 0.2]).text
     let totalLoads = await gate.currentLoadCount()
     assert(recoveredText == "recovered", "Expected recovered transcript, got \(recoveredText)")
     assert(totalLoads == 2, "Loader should have been invoked twice (initial failure + retry)")
@@ -316,7 +317,7 @@ private func testUnloadAndReinitializationLifecycle() async throws {
     await gate.releaseNext(with: .success(firstRuntime))
     try await firstInit.value
 
-    let firstText = try await actor.transcribe(audioSamples: [0.1])
+    let firstText = try await actor.transcribe(audioSamples: [0.1]).text
     assert(firstText == "first")
     await actor.unload()
     assert(firstRuntime.unloadCount == 1, "First runtime must be unloaded")
@@ -356,7 +357,7 @@ private func testUnloadAndReinitializationLifecycle() async throws {
     try await reinit.value
 
     let readyAfterReinit = await actor.isReady
-    let reinitText = try await actor.transcribe(audioSamples: [0.1])
+    let reinitText = try await actor.transcribe(audioSamples: [0.1]).text
     let totalLoads = await gate.currentLoadCount()
     assert(readyAfterReinit, "Actor must be ready after re-initialization")
     assert(reinitText == "reinitialized")

@@ -157,7 +157,7 @@ public final class SpeechmaticsSTTEngine: SpeechToTextEngine, @unchecked Sendabl
             },
             fetch: { jobID, _ in
                 let transcriptData = try await send(try self.buildTranscriptRequest(jobID: jobID))
-                return try self.parseTranscript(from: transcriptData, fallbackDuration: CFAbsoluteTimeGetCurrent() - startTime)
+                return try self.parseTranscript(from: transcriptData, fallbackDuration: CFAbsoluteTimeGetCurrent() - startTime, language: language)
             },
             timeoutError: { attempts in
                 STTError.networkError("Speechmatics transcription timed out after \(attempts) polls.")
@@ -208,17 +208,17 @@ public final class SpeechmaticsSTTEngine: SpeechToTextEngine, @unchecked Sendabl
         } catch let err as STTError { throw err } catch { throw STTError.decodingError(error.localizedDescription) }
     }
 
-    private func parseTranscript(from data: Data, fallbackDuration: Double) throws -> TranscriptionResult {
+    private func parseTranscript(from data: Data, fallbackDuration: Double, language: String?) throws -> TranscriptionResult {
         struct TranscriptResponse: Decodable { let content: String?; let transcript: String?; let text: String?; let duration: Double? }
         do {
             if let decoded = try? JSONDecoder().decode(TranscriptResponse.self, from: data),
                let raw = decoded.content ?? decoded.transcript ?? decoded.text {
-                return TranscriptionResult(text: raw.trimmingCharacters(in: .whitespacesAndNewlines), durationSeconds: decoded.duration ?? fallbackDuration, engineIdentifier: identifier, timestamp: Date())
+                return TranscriptionResult(text: raw.trimmingCharacters(in: .whitespacesAndNewlines), durationSeconds: decoded.duration ?? fallbackDuration, engineIdentifier: identifier, language: language, timestamp: Date())
             }
             guard let raw = String(data: data, encoding: .utf8), !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw STTError.decodingError("Transcript response missing content.")
             }
-            return TranscriptionResult(text: raw.trimmingCharacters(in: .whitespacesAndNewlines), durationSeconds: fallbackDuration, engineIdentifier: identifier, timestamp: Date())
+            return TranscriptionResult(text: raw.trimmingCharacters(in: .whitespacesAndNewlines), durationSeconds: fallbackDuration, engineIdentifier: identifier, language: language, timestamp: Date())
         } catch let err as STTError { throw err } catch { throw STTError.decodingError(error.localizedDescription) }
     }
 }

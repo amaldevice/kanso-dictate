@@ -117,13 +117,24 @@ public enum AudioDataParser {
     }
 }
 
+/// Text of one WhisperKit run and the language it was decoded in.
+public struct WhisperTranscript: Sendable, Equatable {
+    public let text: String
+    public let language: String?
+
+    public init(text: String, language: String? = nil) {
+        self.text = text
+        self.language = language
+    }
+}
+
 /// Minimal runtime seam representing a loaded WhisperKit instance for transcription and unloading.
 public protocol WhisperRuntime: Sendable {
     func transcribe(
         audioSamples: [Float],
         language: String?,
         prompt: String?
-    ) async throws -> String
+    ) async throws -> WhisperTranscript
 
     func unloadModels() async
 }
@@ -154,7 +165,7 @@ private final class WhisperKitRuntime: WhisperRuntime, @unchecked Sendable {
         audioSamples: [Float],
         language: String?,
         prompt: String?
-    ) async throws -> String {
+    ) async throws -> WhisperTranscript {
         var decodeOptions = whisperDecodingOptions(language: language)
         if let prompt = prompt, let tokenizer = kit.tokenizer {
             decodeOptions.promptTokens = tokenizer.encode(text: prompt)
@@ -165,10 +176,11 @@ private final class WhisperKitRuntime: WhisperRuntime, @unchecked Sendable {
             decodeOptions: decodeOptions
         )
 
-        return results
+        let text = results
             .map { $0.text }
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        return WhisperTranscript(text: text, language: results.first?.language)
     }
 
     func unloadModels() async {
@@ -281,7 +293,7 @@ public actor WhisperTranscriptionActor {
         audioSamples: [Float],
         language: String? = nil,
         prompt: String? = nil
-    ) async throws -> String {
+    ) async throws -> WhisperTranscript {
         let runtime: any WhisperRuntime
         switch state {
         case .uninitialized:
@@ -296,7 +308,7 @@ public actor WhisperTranscriptionActor {
             runtime = loadedRuntime
         }
 
-        guard !audioSamples.isEmpty else { return "" }
+        guard !audioSamples.isEmpty else { return WhisperTranscript(text: "") }
 
         return try await runtime.transcribe(
             audioSamples: audioSamples,
@@ -377,7 +389,7 @@ public final class WhisperKitEngine: SpeechToTextEngine, Sendable {
         }
 
         let start = Date()
-        let text = try await actor.transcribe(
+        let transcript = try await actor.transcribe(
             audioSamples: samples,
             language: language,
             prompt: prompt
@@ -385,9 +397,10 @@ public final class WhisperKitEngine: SpeechToTextEngine, Sendable {
         let elapsed = Date().timeIntervalSince(start)
 
         return TranscriptionResult(
-            text: text,
+            text: transcript.text,
             durationSeconds: elapsed,
             engineIdentifier: identifier,
+            language: language ?? transcript.language,
             timestamp: Date()
         )
     }
