@@ -34,6 +34,9 @@ func runLivePushBridgeTests() async throws {
     try await testPushBridgeSetupTimeoutCombinedDeadline()
     try await testPushBridgeSetupCompleteBeforeDeadline()
     print("✔ Push bridge setup-ack deadline (#72) verified")
+    try await testPushBridgeConnectTimeoutWithoutSetupGate()
+    try await testPushBridgeOpenedWithoutSetupGateIgnoresDeadline()
+    print("✔ Push bridge connect deadline without setup gate verified")
     try await testPushBridgeReceiveFailureDuringStopDrain()
     try await testPushBridgeTerminalThenReceiveFailureDuringStop()
     try await testPushBridgeCleanCloseBeforeTerminalFailsStop()
@@ -793,6 +796,68 @@ private func testPushBridgeSetupTimeoutCombinedDeadline() async throws {
     case .failure(let error):
         assertNetworkError(error, "Combined setup timeout must surface as STTError.networkError")
     }
+}
+
+private func testPushBridgeConnectTimeoutWithoutSetupGate() async throws {
+    // Providers without a setup acknowledgement still bound the socket open
+    // by setupTimeout; a late open after the timeout must change nothing.
+    let now = LockedBox<Double>(100)
+    let config = PushEventLiveSessionConfig(
+        parseEvent: fixtureParser,
+        isTerminalEvent: { _ in false },
+        clock: { now.value }
+    )
+    let transport = FakeWebSocketTransport(opened: false)
+    let session = PushEventLiveSession(transport: transport, config: config)
+
+    let finished = LockedBox(false)
+    let processTask = Task { () -> Result<LiveStreamStep, Error> in
+        let result: Result<LiveStreamStep, Error>
+        do { result = .success(try await session.process(chunk: [0.1])) }
+        catch { result = .failure(error) }
+        finished.withLock { $0 = true }
+        return result
+    }
+    try? await Task.sleep(nanoseconds: 100_000_000)
+    assert(!finished.value, "process must block while the socket is still connecting (before deadline)")
+    now.withLock { $0 = 111 }
+    let completed = await pushPollFinished(finished)
+    assert(completed, "process must fail once the connect deadline passes instead of hanging")
+    switch await processTask.value {
+    case .success(let step):
+        assertionFailure("Connect timeout must throw, got success \(step)")
+    case .failure(let error):
+        assertNetworkError(error, "Connect timeout must surface as STTError.networkError")
+        if let sttError = error as? STTError, case .networkError(let msg) = sttError {
+            assert(!msg.contains("://"), "Connect timeout text must not carry a URL, got [\(msg)]")
+        }
+    }
+    assert(transport.cancelCount >= 1, "Connect timeout must cancel transport, got \(transport.cancelCount)")
+
+    transport.open()
+    var thrown: Error?
+    do { _ = try await session.process(chunk: [0.2]) }
+    catch { thrown = error }
+    assertNetworkError(thrown, "A late open must not resurrect a timed-out session")
+    assert(transport.sentMessages.isEmpty, "No audio may be sent after the connect timeout, got \(transport.sentMessages.count)")
+}
+
+private func testPushBridgeOpenedWithoutSetupGateIgnoresDeadline() async throws {
+    // The deadline bounds the open only: once open, a provider without a
+    // setup gate is not timed out by the clock again.
+    let now = LockedBox<Double>(100)
+    let config = PushEventLiveSessionConfig(
+        parseEvent: fixtureParser,
+        isTerminalEvent: { _ in false },
+        clock: { now.value }
+    )
+    let transport = FakeWebSocketTransport(opened: true)
+    let session = PushEventLiveSession(transport: transport, config: config)
+    try await session.waitUntilOpen()
+
+    now.withLock { $0 = 500 }
+    _ = try await session.process(chunk: [0.1])
+    assert(transport.sentMessages.count == 1, "Audio after open must still be sent past the connect deadline")
 }
 
 private func testPushBridgeSetupCompleteBeforeDeadline() async throws {
