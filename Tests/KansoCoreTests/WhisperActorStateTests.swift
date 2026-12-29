@@ -91,6 +91,13 @@ private actor AsyncLoadGate {
 }
 
 func runWhisperActorStateTests() async throws {
+    let automatic = whisperDecodingOptions(language: nil)
+    precondition(automatic.detectLanguage, "Without a language Whisper must detect it, not assume English")
+    precondition(automatic.firstTokenLogProbThreshold == nil, "An uncertain first word must not empty the transcript")
+    let indonesian = whisperDecodingOptions(language: "id")
+    precondition(indonesian.language == "id" && !indonesian.detectLanguage, "A given language must be used as is")
+    print("✔ WhisperKit decoding options verified")
+
     try await testBasicLifecycleAndUnload()
     try await testConcurrentInitializeAndTranscribeCoalescing()
     try await testWhisperKitEngineConcurrentTranscribeCoalescing()

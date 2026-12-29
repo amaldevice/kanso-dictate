@@ -128,6 +128,21 @@ public protocol WhisperRuntime: Sendable {
     func unloadModels() async
 }
 
+package func whisperDecodingOptions(language: String?) -> DecodingOptions {
+    var options = DecodingOptions()
+    options.task = .transcribe
+    options.temperature = 0.0
+    options.skipSpecialTokens = true
+    options.withoutTimestamps = true
+    options.language = language
+    // Without this WhisperKit assumes English when no language is given.
+    options.detectLanguage = language == nil
+    // This check stops at an uncertain first word and retries with random
+    // sampling; when every retry fails too, clear speech comes back empty.
+    options.firstTokenLogProbThreshold = nil
+    return options
+}
+
 private final class WhisperKitRuntime: WhisperRuntime, @unchecked Sendable {
     private let kit: WhisperKit
 
@@ -140,15 +155,7 @@ private final class WhisperKitRuntime: WhisperRuntime, @unchecked Sendable {
         language: String?,
         prompt: String?
     ) async throws -> String {
-        var decodeOptions = DecodingOptions()
-        decodeOptions.task = .transcribe
-        decodeOptions.temperature = 0.0
-        decodeOptions.skipSpecialTokens = true
-        decodeOptions.withoutTimestamps = true
-
-        if let language = language {
-            decodeOptions.language = language
-        }
+        var decodeOptions = whisperDecodingOptions(language: language)
         if let prompt = prompt, let tokenizer = kit.tokenizer {
             decodeOptions.promptTokens = tokenizer.encode(text: prompt)
         }
