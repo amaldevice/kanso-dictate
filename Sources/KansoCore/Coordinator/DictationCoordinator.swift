@@ -640,7 +640,7 @@ public final class DictationCoordinator: ObservableObject {
 
                     // Batch-only deterministic polish (never applied to
                     // already-inserted live text; see TranscriptPolish).
-                    let polishedText = TranscriptPolish.polish(result.text)
+                    let polishedText = TranscriptPolish.polish(result.text, language: result.language)
                     self.lastTranscribedText = polishedText
 
                     let delivered = try await self.deliverTranscript(
@@ -755,7 +755,7 @@ public final class DictationCoordinator: ObservableObject {
                     prompt: nil
                 )
                 guard !Task.isCancelled, self.pipelineGeneration == generation else { return }
-                let polishedText = TranscriptPolish.polish(result.text)
+                let polishedText = TranscriptPolish.polish(result.text, language: result.language)
                 self.lastTranscribedText = polishedText
                 if let liveError {
                     self.onErrorNotification?(
@@ -825,7 +825,7 @@ public final class DictationCoordinator: ObservableObject {
                 )
                 // Superseding already tore the insertion session down.
                 guard !Task.isCancelled, pipelineGeneration == generation else { return }
-                fullText = TranscriptPolish.polish(result.text)
+                fullText = TranscriptPolish.polish(result.text, language: result.language)
                 engineIdentifier = result.engineIdentifier
                 failure = nil
                 notices.append("Live transcription failed: \(streamError.localizedDescription). Full transcription was used instead.")

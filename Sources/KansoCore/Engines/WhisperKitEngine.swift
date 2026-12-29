@@ -388,6 +388,7 @@ public final class WhisperKitEngine: SpeechToTextEngine, Sendable {
             text: text,
             durationSeconds: elapsed,
             engineIdentifier: identifier,
+            language: language,
             timestamp: Date()
         )
     }

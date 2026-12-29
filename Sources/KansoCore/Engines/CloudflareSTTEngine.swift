@@ -152,7 +152,7 @@ public final class CloudflareSTTEngine: SpeechToTextEngine, @unchecked Sendable 
             throw mapHTTPError(statusCode: httpResponse.statusCode, serverMessage: parseErrorMessage(from: data, statusCode: httpResponse.statusCode))
         }
         let elapsed = CFAbsoluteTimeGetCurrent() - startTime
-        return try parseSuccessResponse(from: data, fallbackDuration: elapsed)
+        return try parseSuccessResponse(from: data, fallbackDuration: elapsed, language: language)
     }
 
     private func mapHTTPError(statusCode: Int, serverMessage: String) -> STTError {
@@ -191,7 +191,7 @@ public final class CloudflareSTTEngine: SpeechToTextEngine, @unchecked Sendable 
         return "Unknown error (HTTP \(statusCode))"
     }
 
-    private func parseSuccessResponse(from data: Data, fallbackDuration: Double) throws -> TranscriptionResult {
+    private func parseSuccessResponse(from data: Data, fallbackDuration: Double, language: String?) throws -> TranscriptionResult {
         struct Inner: Decodable {
             let text: String?
             let duration: Double?
@@ -228,6 +228,7 @@ public final class CloudflareSTTEngine: SpeechToTextEngine, @unchecked Sendable 
                 text: raw.trimmingCharacters(in: .whitespacesAndNewlines),
                 durationSeconds: decoded.result?.duration ?? decoded.duration ?? fallbackDuration,
                 engineIdentifier: identifier,
+                language: language,
                 timestamp: Date()
             )
         } catch let err as STTError {

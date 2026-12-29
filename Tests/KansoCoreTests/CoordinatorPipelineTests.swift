@@ -95,7 +95,7 @@ private final class ControllableSTTEngine: SpeechToTextEngine, @unchecked Sendab
 
     /// Resumes the Nth (0-indexed) transcription call with text, ignoring Task cancellation
     /// so tests verify the coordinator's generation guard even for non-cooperative engines.
-    func resumeCall(at index: Int, with text: String) {
+    func resumeCall(at index: Int, with text: String, language: String? = nil) {
         lock.lock()
         let continuation = continuations[index]
         lock.unlock()
@@ -103,6 +103,7 @@ private final class ControllableSTTEngine: SpeechToTextEngine, @unchecked Sendab
             text: text,
             durationSeconds: 1.0,
             engineIdentifier: identifier,
+            language: language,
             timestamp: Date()
         ))
     }
@@ -323,6 +324,8 @@ func runCoordinatorPipelineTests() async {
     print("✔ DictationCoordinator same-identifier reconfiguration keeps live session verified")
     await testBatchTranscriptPolishAppliedBeforePaste()
     print("✔ DictationCoordinator batch transcript polish verified")
+    await testBatchPolishStandaloneIFollowsResultLanguage()
+    print("✔ DictationCoordinator batch polish follows result language verified")
 }
 
 @MainActor
@@ -665,7 +668,7 @@ private func testBatchTranscriptPolishAppliedBeforePaste() async {
     coordinator.startDictation()
     coordinator.stopDictation()
     await engine.waitForCall(count: 1)
-    engine.resumeCall(at: 0, with: "hello  world . i think this works")
+    engine.resumeCall(at: 0, with: "hello  world . i think this works", language: "en")
     await pollUntil { coordinator.state == .idle }
     assert(coordinator.state == .idle, "Got \(coordinator.state)")
     assert(
@@ -673,6 +676,38 @@ private func testBatchTranscriptPolishAppliedBeforePaste() async {
         "Batch text must be polished before paste/history, got '\(coordinator.lastTranscribedText)'"
     )
     assert(historyStore.records.first?.text == "Hello world. I think this works")
+}
+
+@MainActor
+private func testBatchPolishStandaloneIFollowsResultLanguage() async {
+    let cases: [(language: String?, expected: String)] = [
+        ("english", "Think I can"),
+        ("en-US", "Think I can"),
+        ("pl", "Think i can"),
+        ("it", "Think i can"),
+        (nil, "Think i can"),
+    ]
+    for testCase in cases {
+        let recorder = PipelineMockAudioRecorder(stubbedDuration: 1.0)
+        let engine = ControllableSTTEngine()
+        let historyStore = isolatedHistoryStore()
+        let coordinator = DictationCoordinator(
+            recorder: recorder,
+            injector: isolatedInjector(),
+            historyStore: historyStore,
+            activeEngine: engine
+        )
+
+        coordinator.startDictation()
+        coordinator.stopDictation()
+        await engine.waitForCall(count: 1)
+        engine.resumeCall(at: 0, with: "think i can", language: testCase.language)
+        await pollUntil { coordinator.state == .idle }
+        assert(
+            coordinator.lastTranscribedText == testCase.expected,
+            "Language \(String(describing: testCase.language)) must give '\(testCase.expected)', got '\(coordinator.lastTranscribedText)'"
+        )
+    }
 }
 
 @MainActor
