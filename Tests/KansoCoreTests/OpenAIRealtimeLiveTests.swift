@@ -994,7 +994,7 @@ private func testOpenAIRealtimeCoordinatorPreview() async {
         transport: transport,
         session: makeGeminiStubSession()
     )
-    let pasteboard = NSPasteboard.withUniqueName()
+    let pasteboard = isolatedPasteboard()
     pasteboard.clearContents()
     pasteboard.setString("ORIGINAL", forType: .string)
     let frontmost = LockedBox<pid_t?>(100)
@@ -1057,7 +1057,7 @@ private func testOpenAIRealtimeCoordinatorInsertion() async {
         transport: transport,
         session: makeGeminiStubSession()
     )
-    let pasteboard = NSPasteboard.withUniqueName()
+    let pasteboard = isolatedPasteboard()
     pasteboard.clearContents()
     pasteboard.setString("ORIGINAL", forType: .string)
     let frontmost = LockedBox<pid_t?>(100)

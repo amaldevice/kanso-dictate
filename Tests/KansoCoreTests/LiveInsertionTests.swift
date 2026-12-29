@@ -13,7 +13,7 @@ func runLiveInsertionTests() async throws {
 }
 
 private func makeUniquePasteboard() -> NSPasteboard {
-    NSPasteboard.withUniqueName()
+    isolatedPasteboard()
 }
 
 @MainActor

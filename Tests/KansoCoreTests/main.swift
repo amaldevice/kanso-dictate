@@ -163,7 +163,7 @@ do {
 }
 
 // Test 9: TextInjector Pasteboard Snapshot & Restoration
-let customPasteboard = NSPasteboard.withUniqueName()
+let customPasteboard = isolatedPasteboard()
 customPasteboard.clearContents()
 customPasteboard.setString("User original clipboard text", forType: .string)
 
@@ -842,7 +842,7 @@ func testEndToEndWalkingSkeleton() async {
     let recordingDuration = 1.2
 
     // 1. Isolated custom pasteboard
-    let customPasteboard = NSPasteboard.withUniqueName()
+    let customPasteboard = isolatedPasteboard()
     customPasteboard.clearContents()
     customPasteboard.setString("Prior clipboard content", forType: .string)
 
