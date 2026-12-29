@@ -49,6 +49,20 @@ private final class CountingSecretStore: SecretStore, @unchecked Sendable {
     func delete(account: String) throws { try inner.delete(account: account) }
 }
 
+/// Holds a key but refuses to hand it out, like a denied Keychain prompt.
+private final class ReadDeniedSecretStore: SecretStore, @unchecked Sendable {
+    struct Denied: Error {}
+    let inner = InMemorySecretStore()
+    private(set) var reads = 0
+
+    func read(account: String) throws -> String? {
+        reads += 1
+        throw Denied()
+    }
+    func write(_ value: String, account: String) throws { try inner.write(value, account: account) }
+    func delete(account: String) throws { try inner.delete(account: account) }
+}
+
 private func makeSecretTestDefaults() -> (defaults: UserDefaults, suite: String) {
     let suite = "kanso.secrets.test.\(UUID().uuidString)"
     return (UserDefaults(suiteName: suite)!, suite)
@@ -99,6 +113,29 @@ private func runCachedStoreTests() {
     var threw = false
     do { try flaky.write("key-3", account: "stt_api_key") } catch { threw = true }
     assert(threw, "A failed write must be thrown, not swallowed")
+
+    // Settings shows an unreadable key as an empty field and saves every
+    // field on any change: that must neither delete the key nor prompt again.
+    let denied = ReadDeniedSecretStore()
+    try! denied.inner.write("precious", account: "stt_api_key")
+    let guarded = CachedSecretStore(denied)
+    for _ in 0..<3 {
+        do {
+            _ = try guarded.read(account: "stt_api_key")
+            assertionFailure("A denied read must throw")
+        } catch {}
+    }
+    assert(denied.reads == 1, "A denied read must not be repeated, got \(denied.reads)")
+    threw = false
+    do { try guarded.write("", account: "stt_api_key") } catch { threw = true }
+    assert(threw, "Saving an unreadable key as empty must be reported")
+    assert(try! denied.inner.read(account: "stt_api_key") == "precious", "An unreadable key must not be deleted")
+
+    // A newly typed key replaces it, and can then be cleared normally.
+    try! guarded.write("replacement", account: "stt_api_key")
+    assert(try! guarded.read(account: "stt_api_key") == "replacement")
+    try! guarded.write("", account: "stt_api_key")
+    assert(try! denied.inner.read(account: "stt_api_key") == nil, "A key the user can see must be clearable")
 }
 
 private func runSecretMigrationTests() {

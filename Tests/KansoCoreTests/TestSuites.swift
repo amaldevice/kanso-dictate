@@ -11,6 +11,7 @@ let testSuites: [(name: String, run: @MainActor () async throws -> Void)] = [
     ("TriggerAndPolish", { runTriggerAndPolishTests() }),
     ("HUDStateMachine", { runHUDStateMachineTests() }),
     ("AudioRecorderState", { await runAudioRecorderStateTests() }),
+    ("SecretStore", { runSecretStoreTests() }),
     ("PermissionPolling", { await runPermissionPollingTests() }),
     ("BatchJobPolling", { try await runBatchJobPollingTests() }),
     ("EventTapStateMachine", { await runEventTapStateMachineTests() }),
@@ -25,7 +26,6 @@ let testSuites: [(name: String, run: @MainActor () async throws -> Void)] = [
     ("OpenAIRealtimeLive", { try await runOpenAIRealtimeLiveTests() }),
     ("ElevenLabsLive", { try await runElevenLabsLiveTests() }),
     ("RevAILive", { try await runRevAILiveTests() }),
-    ("SecretStore", { runSecretStoreTests() }),
 ]
 
 @MainActor

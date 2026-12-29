@@ -116,11 +116,17 @@ public final class InMemorySecretStore: SecretStore, @unchecked Sendable {
 /// Serves reads from memory and skips writes whose value is already stored,
 /// so a Settings save on every keystroke and every engine rebuild does not
 /// touch the Keychain. A failed write is not cached and is thrown.
+///
+/// A failed read is remembered: asking again would show the Keychain prompt
+/// again on every Settings redraw. Until a value is written, such an account
+/// also refuses an empty write, because Settings then shows an empty field
+/// for a key that exists, and saving that field would delete it.
 public final class CachedSecretStore: SecretStore, @unchecked Sendable {
     private let base: SecretStore
     private let lock = NSLock()
     /// `.some(nil)` records a known-absent account.
     private var cache: [String: String?] = [:]
+    private var readFailures: [String: Error] = [:]
 
     public init(_ base: SecretStore) {
         self.base = base
@@ -129,9 +135,15 @@ public final class CachedSecretStore: SecretStore, @unchecked Sendable {
     public func read(account: String) throws -> String? {
         try lock.withLock {
             if let cached = cache[account] { return cached }
-            let value = try base.read(account: account)
-            cache[account] = .some(value)
-            return value
+            if let failure = readFailures[account] { throw failure }
+            do {
+                let value = try base.read(account: account)
+                cache[account] = .some(value)
+                return value
+            } catch {
+                readFailures[account] = error
+                throw error
+            }
         }
     }
 
@@ -139,8 +151,10 @@ public final class CachedSecretStore: SecretStore, @unchecked Sendable {
         let stored: String? = value.isEmpty ? nil : value
         try lock.withLock {
             if cache[account] == .some(stored) { return }
+            if stored == nil, let failure = readFailures[account] { throw failure }
             try base.write(value, account: account)
             cache[account] = .some(stored)
+            readFailures[account] = nil
         }
     }
 
@@ -148,6 +162,7 @@ public final class CachedSecretStore: SecretStore, @unchecked Sendable {
         try lock.withLock {
             try base.delete(account: account)
             cache[account] = .some(nil)
+            readFailures[account] = nil
         }
     }
 }
