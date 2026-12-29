@@ -179,16 +179,12 @@ public final class CloudflareSTTEngine: SpeechToTextEngine, @unchecked Sendable 
             let error: String?
             let message: String?
         }
-        if let decoded = try? JSONDecoder().decode(Wrapper.self, from: data) {
-            if let msg = decoded.errors?.compactMap(\.message).first, !msg.isEmpty { return msg }
-            for msg in [decoded.error, decoded.message] {
-                if let msg, !msg.isEmpty { return msg }
-            }
-        }
-        if let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return text
-        }
-        return "Unknown error (HTTP \(statusCode))"
+        let decoded = try? JSONDecoder().decode(Wrapper.self, from: data)
+        return HTTPErrorMessage.firstAvailable(
+            [decoded?.errors?.compactMap(\.message).first, decoded?.error, decoded?.message],
+            body: data,
+            statusCode: statusCode
+        )
     }
 
     private func parseSuccessResponse(from data: Data, fallbackDuration: Double) throws -> TranscriptionResult {

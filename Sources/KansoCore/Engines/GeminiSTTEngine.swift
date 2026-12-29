@@ -203,14 +203,8 @@ public final class GeminiSTTEngine: SpeechToTextEngine, @unchecked Sendable {
             let error: Inner?
             let message: String?
         }
-        if let decoded = try? JSONDecoder().decode(Wrapper.self, from: data) {
-            if let msg = decoded.error?.message, !msg.isEmpty { return msg }
-            if let msg = decoded.message, !msg.isEmpty { return msg }
-        }
-        if let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return text
-        }
-        return "Unknown error (HTTP \(statusCode))"
+        let decoded = try? JSONDecoder().decode(Wrapper.self, from: data)
+        return HTTPErrorMessage.firstAvailable([decoded?.error?.message, decoded?.message], body: data, statusCode: statusCode)
     }
 
     private func parseSuccessResponse(from data: Data, fallbackDuration: Double) throws -> TranscriptionResult {

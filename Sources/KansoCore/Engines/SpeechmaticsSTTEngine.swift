@@ -177,11 +177,12 @@ public final class SpeechmaticsSTTEngine: SpeechToTextEngine, @unchecked Sendabl
 
     private func parseErrorMessage(from data: Data, statusCode: Int) -> String {
         struct Wrapper: Decodable { let error: String?; let message: String?; let detail: String? }
-        if let decoded = try? JSONDecoder().decode(Wrapper.self, from: data) {
-            for msg in [decoded.error, decoded.message, decoded.detail] { if let msg, !msg.isEmpty { return msg } }
-        }
-        if let text = String(data: data, encoding: .utf8), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return text }
-        return "Unknown error (HTTP \(statusCode))"
+        let decoded = try? JSONDecoder().decode(Wrapper.self, from: data)
+        return HTTPErrorMessage.firstAvailable(
+            [decoded?.error, decoded?.message, decoded?.detail],
+            body: data,
+            statusCode: statusCode
+        )
     }
 
     private func parseJobID(from data: Data) throws -> String {
