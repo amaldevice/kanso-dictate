@@ -37,42 +37,57 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var liveInsertionEnabled: Bool
     @Published public var pttTrigger: PTTTriggerKey
     @Published public var triggerMode: PTTTriggerMode
+    /// Shown at the top of Settings when the Keychain could not load or save a key.
+    @Published public var secretStoreError: String?
     public let permissionCoordinator: PermissionPollingCoordinator
+    private let secrets: SecretStore
     public var onSettingsChanged: (@MainActor () -> Void)?
     public var onHotkeyChanged: (@MainActor (PTTTriggerKey) -> Void)?
     public var onTriggerModeChanged: (@MainActor (PTTTriggerMode) -> Void)?
     public init(
+        secrets: SecretStore,
         onSettingsChanged: (@MainActor () -> Void)? = nil,
         permissionCoordinator: PermissionPollingCoordinator? = nil
     ) {
+        self.secrets = secrets
         self.onSettingsChanged = onSettingsChanged
         self.permissionCoordinator = permissionCoordinator ?? PermissionPollingCoordinator()
         self.pttTrigger = PTTTriggerKey.load()
         self.triggerMode = PTTTriggerMode.load()
+        var loadErrors: [Error] = []
+        // Keychain value first; a failed read keeps the UserDefaults copy in use.
+        func secret(_ account: String) -> String {
+            do {
+                if let stored = try secrets.read(account: account) { return stored }
+            } catch {
+                loadErrors.append(error)
+            }
+            return UserDefaults.standard.string(forKey: account) ?? ""
+        }
         let rawMode = UserDefaults.standard.string(forKey: "stt_provider_mode") ?? STTProviderMode.remote.rawValue
         self.providerMode = STTProviderMode(rawValue: rawMode) ?? .remote
         self.baseURL = UserDefaults.standard.string(forKey: "stt_base_url") ?? "https://api.groq.com/openai/v1"
-        self.apiKey = UserDefaults.standard.string(forKey: "stt_api_key") ?? ""
+        self.apiKey = secret("stt_api_key")
         self.modelName = UserDefaults.standard.string(forKey: "stt_model") ?? "whisper-large-v3-turbo"
         self.mistralRealtimeEnabled = UserDefaults.standard.bool(forKey: DictationCoordinator.mistralRealtimeEnabledDefaultsKey)
         self.mistralRealtimeModel = UserDefaults.standard.string(forKey: DictationCoordinator.mistralRealtimeModelDefaultsKey) ?? MistralRealtimeSTTEngine.defaultRealtimeModel
         self.modelVariant = UserDefaults.standard.string(forKey: "whisperkit_model_variant") ?? "openai_whisper-base"
         self.cacheDirectory = UserDefaults.standard.string(forKey: "whisperkit_cache_directory") ?? WhisperKitConfig.defaultDownloadBase.path
-        self.geminiApiKey = UserDefaults.standard.string(forKey: "gemini_api_key") ?? ""
+        self.geminiApiKey = secret("gemini_api_key")
         self.geminiModel = UserDefaults.standard.string(forKey: "gemini_model") ?? GeminiSTTConfig.defaultModel
         self.geminiLiveModel = UserDefaults.standard.string(forKey: DictationCoordinator.geminiLiveModelDefaultsKey) ?? GeminiSTTConfig.defaultLiveModel
-        self.deepgramApiKey = UserDefaults.standard.string(forKey: "deepgram_api_key") ?? ""
+        self.deepgramApiKey = secret("deepgram_api_key")
         self.deepgramModel = UserDefaults.standard.string(forKey: "deepgram_model") ?? DeepgramSTTConfig.defaultModel
         self.cloudflareAccountID = UserDefaults.standard.string(forKey: "cloudflare_account_id") ?? ""
-        self.cloudflareApiToken = UserDefaults.standard.string(forKey: "cloudflare_api_token") ?? ""
+        self.cloudflareApiToken = secret("cloudflare_api_token")
         self.cloudflareLiveModel = UserDefaults.standard.string(forKey: DictationCoordinator.cloudflareLiveModelDefaultsKey) ?? CloudflareSTTConfig.defaultLiveModel
-        self.assemblyaiApiKey = UserDefaults.standard.string(forKey: "assemblyai_api_key") ?? ""
+        self.assemblyaiApiKey = secret("assemblyai_api_key")
         self.assemblyaiModel = UserDefaults.standard.string(forKey: "assemblyai_model") ?? AssemblyAISTTConfig.defaultModel
-        self.speechmaticsApiKey = UserDefaults.standard.string(forKey: "speechmatics_api_key") ?? ""
+        self.speechmaticsApiKey = secret("speechmatics_api_key")
         self.speechmaticsModel = UserDefaults.standard.string(forKey: "speechmatics_model") ?? SpeechmaticsSTTConfig.defaultModel
-        self.revaiApiKey = UserDefaults.standard.string(forKey: "revai_api_key") ?? ""
+        self.revaiApiKey = secret("revai_api_key")
         self.revaiModel = UserDefaults.standard.string(forKey: "revai_model") ?? RevAISTTConfig.defaultModel
-        self.elevenlabsApiKey = UserDefaults.standard.string(forKey: "elevenlabs_api_key") ?? ""
+        self.elevenlabsApiKey = secret("elevenlabs_api_key")
         self.elevenlabsModel = UserDefaults.standard.string(forKey: "elevenlabs_model") ?? ElevenLabsSTTConfig.defaultModel
         self.whistleModelVariant = WhistleModelVariant.variant(
             forID: UserDefaults.standard.string(forKey: DictationCoordinator.whistleModelVariantDefaultsKey)
@@ -84,6 +99,11 @@ public final class SettingsViewModel: ObservableObject {
         ).id
         self.peelKeywords = UserDefaults.standard.string(forKey: DictationCoordinator.peelKeywordsDefaultsKey) ?? ""
         self.liveInsertionEnabled = DictationCoordinator.resolvedLiveInsertionEnabled()
+        self.secretStoreError = loadErrors.first.map { Self.keychainMessage(for: $0, action: "read") }
+    }
+
+    private static func keychainMessage(for error: Error, action: String) -> String {
+        "Could not \(action) API keys in the Keychain. \(error)"
     }
 
     @Published public var whistleModelStatusText: String = "Checking model…"
@@ -162,7 +182,7 @@ public final class SettingsViewModel: ObservableObject {
     /// or a qualifying OpenAI Realtime config (OpenAI endpoint plus a
     /// realtime-capable transcription model).
     public var isLiveInsertionAvailable: Bool {
-        DictationCoordinator.isLiveCapable(providerMode: providerMode)
+        DictationCoordinator.isLiveCapable(providerMode: providerMode, secrets: secrets)
     }
 
     /// Whether the Remote base URL is Mistral's — the only endpoint the
@@ -229,28 +249,41 @@ public final class SettingsViewModel: ObservableObject {
     public func save() {
         UserDefaults.standard.set(providerMode.rawValue, forKey: "stt_provider_mode")
         UserDefaults.standard.set(baseURL, forKey: "stt_base_url")
-        UserDefaults.standard.set(apiKey, forKey: "stt_api_key")
+        var saveErrors: [Error] = []
+        // The store skips unchanged values, so saving on every keystroke
+        // does not touch the Keychain.
+        func saveSecret(_ value: String, account: String) {
+            do {
+                try secrets.write(value, account: account)
+                // The Keychain now holds the value, so drop any legacy copy.
+                UserDefaults.standard.removeObject(forKey: account)
+            } catch {
+                saveErrors.append(error)
+            }
+        }
+        saveSecret(apiKey, account: "stt_api_key")
         UserDefaults.standard.set(modelName, forKey: "stt_model")
         UserDefaults.standard.set(mistralRealtimeEnabled, forKey: DictationCoordinator.mistralRealtimeEnabledDefaultsKey)
         UserDefaults.standard.set(mistralRealtimeModel, forKey: DictationCoordinator.mistralRealtimeModelDefaultsKey)
         UserDefaults.standard.set(modelVariant, forKey: "whisperkit_model_variant")
         UserDefaults.standard.set(cacheDirectory, forKey: "whisperkit_cache_directory")
-        UserDefaults.standard.set(geminiApiKey, forKey: "gemini_api_key")
+        saveSecret(geminiApiKey, account: "gemini_api_key")
         UserDefaults.standard.set(geminiModel, forKey: "gemini_model")
         UserDefaults.standard.set(geminiLiveModel, forKey: DictationCoordinator.geminiLiveModelDefaultsKey)
-        UserDefaults.standard.set(deepgramApiKey, forKey: "deepgram_api_key")
+        saveSecret(deepgramApiKey, account: "deepgram_api_key")
         UserDefaults.standard.set(deepgramModel, forKey: "deepgram_model")
         UserDefaults.standard.set(cloudflareAccountID, forKey: "cloudflare_account_id")
-        UserDefaults.standard.set(cloudflareApiToken, forKey: "cloudflare_api_token")
+        saveSecret(cloudflareApiToken, account: "cloudflare_api_token")
         UserDefaults.standard.set(cloudflareLiveModel, forKey: DictationCoordinator.cloudflareLiveModelDefaultsKey)
-        UserDefaults.standard.set(assemblyaiApiKey, forKey: "assemblyai_api_key")
+        saveSecret(assemblyaiApiKey, account: "assemblyai_api_key")
         UserDefaults.standard.set(assemblyaiModel, forKey: "assemblyai_model")
-        UserDefaults.standard.set(speechmaticsApiKey, forKey: "speechmatics_api_key")
+        saveSecret(speechmaticsApiKey, account: "speechmatics_api_key")
         UserDefaults.standard.set(speechmaticsModel, forKey: "speechmatics_model")
-        UserDefaults.standard.set(revaiApiKey, forKey: "revai_api_key")
+        saveSecret(revaiApiKey, account: "revai_api_key")
         UserDefaults.standard.set(revaiModel, forKey: "revai_model")
-        UserDefaults.standard.set(elevenlabsApiKey, forKey: "elevenlabs_api_key")
+        saveSecret(elevenlabsApiKey, account: "elevenlabs_api_key")
         UserDefaults.standard.set(elevenlabsModel, forKey: "elevenlabs_model")
+        secretStoreError = saveErrors.first.map { Self.keychainMessage(for: $0, action: "save") }
         UserDefaults.standard.set(whistleModelVariant, forKey: DictationCoordinator.whistleModelVariantDefaultsKey)
         UserDefaults.standard.set(whistleLanguage, forKey: "whistle_language")
         UserDefaults.standard.set(whistleKeywords, forKey: "whistle_keywords")
@@ -292,11 +325,12 @@ public struct SettingsView: View {
     public init(
         viewModel: SettingsViewModel? = nil,
         coordinator: DictationCoordinator? = nil,
+        secrets: SecretStore,
         onSettingsChanged: (@MainActor () -> Void)? = nil,
         onHotkeyChanged: (@MainActor (PTTTriggerKey) -> Void)? = nil,
         onTriggerModeChanged: (@MainActor (PTTTriggerMode) -> Void)? = nil
     ) {
-        let vm = viewModel ?? SettingsViewModel()
+        let vm = viewModel ?? SettingsViewModel(secrets: secrets)
         if let coordinator = coordinator {
             vm.onSettingsChanged = {
                 onSettingsChanged?()
@@ -317,6 +351,13 @@ public struct SettingsView: View {
 
     public var body: some View {
         Form {
+            if let secretStoreError = viewModel.secretStoreError {
+                Section {
+                    Text(secretStoreError)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                }
+            }
                 Section("Speech-to-Text Provider") {
                     Picker("Provider:", selection: $viewModel.providerMode) {
                         Text("Remote (OpenAI-Compatible)").tag(STTProviderMode.remote)

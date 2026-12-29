@@ -188,9 +188,10 @@ private func testLiveCapableGatingByProviderMode() {
     // mode (local WhisperKit and the remaining remote providers) does not.
     let (defaults, suite) = makeSuiteDefaults()
     defer { defaults.removePersistentDomain(forName: suite) }
+    let secrets = InMemorySecretStore()
     for mode in STTProviderMode.allCases {
         let expected = mode == .whistle || mode == .peel || mode == .deepgram || mode == .cloudflare || mode == .assemblyai || mode == .speechmatics || mode == .gemini || mode == .elevenlabs || mode == .revai
-        let capable = DictationCoordinator.isLiveCapable(providerMode: mode, defaults: defaults)
+        let capable = DictationCoordinator.isLiveCapable(providerMode: mode, defaults: defaults, secrets: secrets)
         assert(
             capable == expected,
             "Provider mode \(mode.rawValue): live-capable must be \(expected), got \(capable)"

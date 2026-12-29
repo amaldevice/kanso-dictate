@@ -956,7 +956,8 @@ let geminiAudio = Data([0x52, 0x49, 0x46, 0x46, 0x00, 0x01, 0x02, 0x03])
 let genRequest = try geminiEngine.buildRequest(audioData: geminiAudio, language: "id", prompt: "Kanso, Whisper")
 assert(genRequest.httpMethod == "POST", "Request must be POST")
 assert(genRequest.url?.absoluteString.contains("generativelanguage.googleapis.com/v1beta/models/gemini-3.5-transcribe:generateContent") == true, "URL mismatch: \(genRequest.url?.absoluteString ?? "")")
-assert(genRequest.url?.query?.contains("key=AIza-test-key") == true, "Query must contain key")
+assert(genRequest.value(forHTTPHeaderField: "x-goog-api-key") == "AIza-test-key", "Key must travel in the x-goog-api-key header")
+assert(genRequest.url?.query == nil, "Key must not be in the URL query, got \(genRequest.url?.query ?? "")")
 assert(genRequest.value(forHTTPHeaderField: "Content-Type") == "application/json", "Content-Type mismatch")
 let genBody = try JSONSerialization.jsonObject(with: genRequest.httpBody!) as! [String: Any]
 let contents = genBody["contents"] as! [[String: Any]]
@@ -1127,21 +1128,22 @@ print("✔ GeminiSTTEngine error taxonomy verified")
 func testGeminiFactory() async {
     let suite = "test.gemini.factory.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
+    let secrets = InMemorySecretStore()
     defaults.set(STTProviderMode.gemini.rawValue, forKey: "stt_provider_mode")
-    defaults.set("AIza-gemini-secret", forKey: "gemini_api_key")
+    try! secrets.write("AIza-gemini-secret", account: "gemini_api_key")
     defaults.set("gemini-3.5-transcribe", forKey: "gemini_model")
-    defaults.set("gsk-groq-secret", forKey: "stt_api_key")
-    let built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    try! secrets.write("gsk-groq-secret", account: "stt_api_key")
+    let built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(built.identifier == "gemini.gemini-3.5-transcribe", "Factory identifier mismatch: \(built.identifier)")
     assert(built.isLocal == false, "Factory Gemini must be remote")
     let geminiBuilt = built as! GeminiSTTEngine
     assert(geminiBuilt.config.apiKey == "AIza-gemini-secret", "Factory must use isolated gemini key, not Groq key")
     defaults.removeObject(forKey: "gemini_model")
-    let defaulted = DictationCoordinator.makeEngineFromPreferences(defaults: defaults) as! GeminiSTTEngine
+    let defaulted = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets) as! GeminiSTTEngine
     assert(defaulted.config.model == "gemini-3.5-transcribe", "Factory default model mismatch: \(defaulted.config.model)")
     // Existing modes unchanged
     defaults.set(STTProviderMode.remote.rawValue, forKey: "stt_provider_mode")
-    let remote = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    let remote = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(remote.identifier == "remote.whisper-large-v3-turbo" || remote.identifier.hasPrefix("remote."), "Remote factory broke: \(remote.identifier)")
     defaults.removePersistentDomain(forName: suite)
 }
@@ -1299,26 +1301,27 @@ print("✔ DeepgramSTTEngine error taxonomy verified")
 func testDeepgramFactory() async {
     let suite = "test.deepgram.factory.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
+    let secrets = InMemorySecretStore()
     defaults.set(STTProviderMode.deepgram.rawValue, forKey: "stt_provider_mode")
-    defaults.set("dg-secret", forKey: "deepgram_api_key")
+    try! secrets.write("dg-secret", account: "deepgram_api_key")
     defaults.set("nova-3", forKey: "deepgram_model")
-    defaults.set("gsk-groq-secret", forKey: "stt_api_key")
-    defaults.set("AIza-gemini-secret", forKey: "gemini_api_key")
-    let built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    try! secrets.write("gsk-groq-secret", account: "stt_api_key")
+    try! secrets.write("AIza-gemini-secret", account: "gemini_api_key")
+    let built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(built.identifier == "deepgram.nova-3", "Factory identifier mismatch: \(built.identifier)")
     assert(built.isLocal == false, "Factory Deepgram must be remote")
     let dgBuilt = built as! DeepgramSTTEngine
     assert(dgBuilt.config.apiKey == "dg-secret", "Factory must use isolated deepgram key")
     // Default model fallback
     defaults.removeObject(forKey: "deepgram_model")
-    let defaulted = DictationCoordinator.makeEngineFromPreferences(defaults: defaults) as! DeepgramSTTEngine
+    let defaulted = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets) as! DeepgramSTTEngine
     assert(defaulted.config.model == "nova-3", "Factory default model mismatch")
     // Existing modes unchanged
     defaults.set(STTProviderMode.remote.rawValue, forKey: "stt_provider_mode")
-    let remote = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    let remote = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(remote.identifier.hasPrefix("remote."), "Remote factory broke: \(remote.identifier)")
     defaults.set(STTProviderMode.gemini.rawValue, forKey: "stt_provider_mode")
-    let gemini = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    let gemini = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(gemini.identifier.hasPrefix("gemini."), "Gemini factory broke: \(gemini.identifier)")
     defaults.removePersistentDomain(forName: suite)
 }
@@ -1469,13 +1472,14 @@ print("✔ CloudflareSTTEngine error taxonomy verified")
 func testCloudflareFactory() async {
     let suite = "test.cloudflare.factory.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
+    let secrets = InMemorySecretStore()
     defaults.set(STTProviderMode.cloudflare.rawValue, forKey: "stt_provider_mode")
     defaults.set("cf-acct-123", forKey: "cloudflare_account_id")
-    defaults.set("cf-token-secret", forKey: "cloudflare_api_token")
-    defaults.set("gsk-groq-secret", forKey: "stt_api_key")
-    defaults.set("AIza-gemini-secret", forKey: "gemini_api_key")
-    defaults.set("dg-secret", forKey: "deepgram_api_key")
-    let built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    try! secrets.write("cf-token-secret", account: "cloudflare_api_token")
+    try! secrets.write("gsk-groq-secret", account: "stt_api_key")
+    try! secrets.write("AIza-gemini-secret", account: "gemini_api_key")
+    try! secrets.write("dg-secret", account: "deepgram_api_key")
+    let built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(built.identifier == "cloudflare.whisper-large-v3-turbo", "Factory identifier mismatch: \(built.identifier)")
     assert(built.isLocal == false, "Factory Cloudflare must be remote")
     let cfBuilt = built as! CloudflareSTTEngine
@@ -1483,13 +1487,13 @@ func testCloudflareFactory() async {
     assert(cfBuilt.config.apiToken == "cf-token-secret", "Factory must use isolated cloudflare token")
     // Existing modes unchanged
     defaults.set(STTProviderMode.remote.rawValue, forKey: "stt_provider_mode")
-    let remote = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    let remote = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(remote.identifier.hasPrefix("remote."), "Remote factory broke: \(remote.identifier)")
     defaults.set(STTProviderMode.gemini.rawValue, forKey: "stt_provider_mode")
-    let gemini = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    let gemini = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(gemini.identifier.hasPrefix("gemini."), "Gemini factory broke: \(gemini.identifier)")
     defaults.set(STTProviderMode.deepgram.rawValue, forKey: "stt_provider_mode")
-    let dg = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    let dg = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(dg.identifier.hasPrefix("deepgram."), "Deepgram factory broke: \(dg.identifier)")
     defaults.removePersistentDomain(forName: suite)
 }
@@ -1706,20 +1710,21 @@ print("✔ AssemblyAISTTEngine error taxonomy verified")
 func testAssemblyAIFactory() async {
     let suite = "test.assemblyai.factory.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
+    let secrets = InMemorySecretStore()
     defaults.set(STTProviderMode.assemblyai.rawValue, forKey: "stt_provider_mode")
-    defaults.set("aai-secret", forKey: "assemblyai_api_key")
+    try! secrets.write("aai-secret", account: "assemblyai_api_key")
     defaults.set("universal-2", forKey: "assemblyai_model")
-    defaults.set("gsk-groq-secret", forKey: "stt_api_key")
-    let built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    try! secrets.write("gsk-groq-secret", account: "stt_api_key")
+    let built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(built.identifier == "assemblyai.universal-2", "Factory identifier mismatch: \(built.identifier)")
     assert(built.isLocal == false, "Factory AssemblyAI must be remote")
     let aaiBuilt = built as! AssemblyAISTTEngine
     assert(aaiBuilt.config.apiKey == "aai-secret", "Factory must use isolated assemblyai key")
     defaults.removeObject(forKey: "assemblyai_model")
-    let defaulted = DictationCoordinator.makeEngineFromPreferences(defaults: defaults) as! AssemblyAISTTEngine
+    let defaulted = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets) as! AssemblyAISTTEngine
     assert(defaulted.config.model == "universal-2", "Factory default model mismatch")
     defaults.set(STTProviderMode.remote.rawValue, forKey: "stt_provider_mode")
-    let remote = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    let remote = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(remote.identifier.hasPrefix("remote."), "Remote factory broke: \(remote.identifier)")
     defaults.removePersistentDomain(forName: suite)
 }
@@ -1922,20 +1927,21 @@ print("✔ SpeechmaticsSTTEngine error taxonomy verified")
 func testSpeechmaticsFactory() async {
     let suite = "test.speechmatics.factory.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
+    let secrets = InMemorySecretStore()
     defaults.set(STTProviderMode.speechmatics.rawValue, forKey: "stt_provider_mode")
-    defaults.set("sm-secret", forKey: "speechmatics_api_key")
+    try! secrets.write("sm-secret", account: "speechmatics_api_key")
     defaults.set("enhanced", forKey: "speechmatics_model")
-    defaults.set("gsk-groq-secret", forKey: "stt_api_key")
-    let built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    try! secrets.write("gsk-groq-secret", account: "stt_api_key")
+    let built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(built.identifier == "speechmatics.enhanced", "Factory identifier mismatch: \(built.identifier)")
     assert(built.isLocal == false, "Factory Speechmatics must be remote")
     let smBuilt = built as! SpeechmaticsSTTEngine
     assert(smBuilt.config.apiKey == "sm-secret", "Factory must use isolated speechmatics key")
     defaults.removeObject(forKey: "speechmatics_model")
-    let defaulted = DictationCoordinator.makeEngineFromPreferences(defaults: defaults) as! SpeechmaticsSTTEngine
+    let defaulted = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets) as! SpeechmaticsSTTEngine
     assert(defaulted.config.model == "enhanced", "Factory default model mismatch")
     defaults.set(STTProviderMode.assemblyai.rawValue, forKey: "stt_provider_mode")
-    let aai = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    let aai = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(aai.identifier.hasPrefix("assemblyai."), "AssemblyAI factory broke: \(aai.identifier)")
     defaults.removePersistentDomain(forName: suite)
 }
@@ -2132,20 +2138,21 @@ print("✔ RevAISTTEngine error taxonomy verified")
 func testRevAIFactory() async {
     let suite = "test.revai.factory.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
+    let secrets = InMemorySecretStore()
     defaults.set(STTProviderMode.revai.rawValue, forKey: "stt_provider_mode")
-    defaults.set("rev-secret", forKey: "revai_api_key")
+    try! secrets.write("rev-secret", account: "revai_api_key")
     defaults.set("reverb", forKey: "revai_model")
-    defaults.set("gsk-groq-secret", forKey: "stt_api_key")
-    let built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    try! secrets.write("gsk-groq-secret", account: "stt_api_key")
+    let built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(built.identifier == "revai.reverb", "Factory identifier mismatch: \(built.identifier)")
     assert(built.isLocal == false, "Factory Rev.ai must be remote")
     let revBuilt = built as! RevAISTTEngine
     assert(revBuilt.config.apiKey == "rev-secret", "Factory must use isolated revai key")
     defaults.removeObject(forKey: "revai_model")
-    let defaulted = DictationCoordinator.makeEngineFromPreferences(defaults: defaults) as! RevAISTTEngine
+    let defaulted = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets) as! RevAISTTEngine
     assert(defaulted.config.model == "reverb", "Factory default model mismatch")
     defaults.set(STTProviderMode.speechmatics.rawValue, forKey: "stt_provider_mode")
-    let sm = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    let sm = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(sm.identifier.hasPrefix("speechmatics."), "Speechmatics factory broke: \(sm.identifier)")
     defaults.removePersistentDomain(forName: suite)
 }
@@ -2298,26 +2305,27 @@ print("✔ ElevenLabsSTTEngine error taxonomy verified")
 func testElevenLabsFactory() async {
     let suite = "test.elevenlabs.factory.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
+    let secrets = InMemorySecretStore()
     defaults.set(STTProviderMode.elevenlabs.rawValue, forKey: "stt_provider_mode")
-    defaults.set("xi-secret", forKey: "elevenlabs_api_key")
+    try! secrets.write("xi-secret", account: "elevenlabs_api_key")
     defaults.set("scribe_v2", forKey: "elevenlabs_model")
-    defaults.set("gsk-groq-secret", forKey: "stt_api_key")
-    defaults.set("rev-secret", forKey: "revai_api_key")
-    let built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    try! secrets.write("gsk-groq-secret", account: "stt_api_key")
+    try! secrets.write("rev-secret", account: "revai_api_key")
+    let built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(built.identifier == "elevenlabs.scribe-v2", "Factory identifier mismatch: \(built.identifier)")
     assert(built.isLocal == false, "Factory ElevenLabs must be remote")
     let elBuilt = built as! ElevenLabsSTTEngine
     assert(elBuilt.config.apiKey == "xi-secret", "Factory must use isolated elevenlabs key")
     // Default model fallback
     defaults.removeObject(forKey: "elevenlabs_model")
-    let defaulted = DictationCoordinator.makeEngineFromPreferences(defaults: defaults) as! ElevenLabsSTTEngine
+    let defaulted = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets) as! ElevenLabsSTTEngine
     assert(defaulted.config.model == "scribe_v2", "Factory default model mismatch")
     // Existing modes unchanged
     defaults.set(STTProviderMode.remote.rawValue, forKey: "stt_provider_mode")
-    let remote = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    let remote = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(remote.identifier.hasPrefix("remote."), "Remote factory broke: \(remote.identifier)")
     defaults.set(STTProviderMode.revai.rawValue, forKey: "stt_provider_mode")
-    let rev = DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+    let rev = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     assert(rev.identifier.hasPrefix("revai."), "Rev.ai factory broke: \(rev.identifier)")
     defaults.removePersistentDomain(forName: suite)
 }
@@ -2340,10 +2348,11 @@ if ProcessInfo.processInfo.environment["KANSO_LIVE_ELEVENLABS"] == "1" {
 func testTrimmedFactoryCredentials() async {
     let suite = "test.trimmed.factory.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
+    let secrets = InMemorySecretStore()
     defaults.set(STTProviderMode.deepgram.rawValue, forKey: "stt_provider_mode")
-    defaults.set("  dg-spaced-key  ", forKey: "deepgram_api_key")
+    try! secrets.write("  dg-spaced-key  ", account: "deepgram_api_key")
     defaults.set("  nova-3  ", forKey: "deepgram_model")
-    let built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults) as! DeepgramSTTEngine
+    let built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets) as! DeepgramSTTEngine
     assert(built.config.apiKey == "dg-spaced-key", "Factory must pass trimmed key, got [\(built.config.apiKey ?? "nil")]")
     assert(built.config.model == "nova-3", "Factory must pass trimmed model, got [\(built.config.model)]")
     defaults.removePersistentDomain(forName: suite)

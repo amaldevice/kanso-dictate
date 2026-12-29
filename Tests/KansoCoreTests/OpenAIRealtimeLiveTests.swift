@@ -382,14 +382,15 @@ private func testOpenAIRealtimeQualification() {
 private func testOpenAIRealtimeFactoryGating() {
     let suite = "test.openai.realtime.factory.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
+    let secrets = InMemorySecretStore()
     defer { defaults.removePersistentDomain(forName: suite) }
     defaults.set(STTProviderMode.remote.rawValue, forKey: "stt_provider_mode")
-    defaults.set("oai-test-key", forKey: "stt_api_key")
+    try! secrets.write("oai-test-key", account: "stt_api_key")
 
     func build(baseURL: String, model: String) -> any SpeechToTextEngine {
         defaults.set(baseURL, forKey: "stt_base_url")
         defaults.set(model, forKey: "stt_model")
-        return DictationCoordinator.makeEngineFromPreferences(defaults: defaults)
+        return DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets)
     }
 
     // Qualifying OpenAI config: the factory-built engine conforms to

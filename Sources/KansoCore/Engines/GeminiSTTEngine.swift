@@ -101,16 +101,11 @@ public final class GeminiSTTEngine: SpeechToTextEngine, @unchecked Sendable {
             throw STTError.httpError(statusCode: 401, message: "Missing Gemini API key. Paste one from Google AI Studio in Settings.")
         }
 
-        var components = URLComponents(url: try endpointURL(for: config.model), resolvingAgainstBaseURL: false)!
-        components.queryItems = [URLQueryItem(name: "key", value: key)]
-        guard let fullURL = components.url else {
-            throw STTError.invalidEndpoint("Could not construct Gemini API URL")
-        }
-
-        var request = URLRequest(url: fullURL)
+        var request = URLRequest(url: try endpointURL(for: config.model))
         request.httpMethod = "POST"
         request.timeoutInterval = config.timeoutInterval
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        // The key travels only in this header, never in the URL.
         request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
 
         let base64Audio = audioData.base64EncodedString()
@@ -312,20 +307,15 @@ extension GeminiSTTEngine: LiveStreamingEngine {
     }
 
     /// Builds the streaming `GET wss://.../BidiGenerateContent` upgrade
-    /// request: the stored key as `?key=` and `x-goog-api-key`, like
-    /// batch. A missing key throws the same 401 as `buildRequest`, before
+    /// request: the stored key in `x-goog-api-key` only, like batch. A
+    /// missing key throws the same 401 as `buildRequest`, before
     /// connecting, so the coordinator's live-error path falls back to
     /// the batch transcription in preview mode.
     public func buildLiveRequest(language: String?) throws -> URLRequest {
         guard let key = trimmedKey else {
             throw STTError.httpError(statusCode: 401, message: "Missing Gemini API key. Paste one from Google AI Studio in Settings.")
         }
-        var components = URLComponents(url: Self.baseLiveURL, resolvingAgainstBaseURL: false)!
-        components.queryItems = [URLQueryItem(name: "key", value: key)]
-        guard let url = components.url else {
-            throw STTError.invalidEndpoint("Could not construct Gemini Live API URL")
-        }
-        var request = URLRequest(url: url)
+        var request = URLRequest(url: Self.baseLiveURL)
         request.timeoutInterval = config.timeoutInterval
         request.setValue(key, forHTTPHeaderField: "x-goog-api-key")
         return request

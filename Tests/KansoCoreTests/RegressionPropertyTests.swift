@@ -211,6 +211,7 @@ private func providerRegressions() async {
     await Properties.check("b397c52 pasted credentials are trimmed for every provider") { g in
         let suite = "prop.trim.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
+        let secrets = InMemorySecretStore()
         defer { defaults.removePersistentDomain(forName: suite) }
         let pad = { (g: inout SeededGenerator, s: String) in g.pick(padding) + s + g.pick(padding) }
         let audio = Data([1, 2])
@@ -218,11 +219,11 @@ private func providerRegressions() async {
         defaults.set(mode.rawValue, forKey: "stt_provider_mode")
         for key in ["stt_api_key", "gemini_api_key", "deepgram_api_key", "cloudflare_api_token", "assemblyai_api_key",
                     "speechmatics_api_key", "revai_api_key", "elevenlabs_api_key"] {
-            defaults.set(pad(&g, "KEY"), forKey: key)
+            try! secrets.write(pad(&g, "KEY"), account: key)
         }
         defaults.set(pad(&g, "ACCT"), forKey: "cloudflare_account_id")
         let request: URLRequest, header: String, want: String
-        switch DictationCoordinator.makeEngineFromPreferences(defaults: defaults) {
+        switch DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets) {
         case let e as OpenAICompatibleSTTEngine:
             (request, header, want) = (try e.buildRequest(audioData: audio, language: nil, prompt: nil), "Authorization", "Bearer KEY")
         case let e as GeminiSTTEngine:

@@ -595,12 +595,13 @@ private func testCloudflareBatchUnchangedWithLiveModel() {
 private func testCloudflareLiveFactoryDefaults() {
     let suite = "test.cloudflare.live.factory.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
+    let secrets = InMemorySecretStore()
     defaults.set(STTProviderMode.cloudflare.rawValue, forKey: "stt_provider_mode")
     defaults.set("  acct-123  ", forKey: "cloudflare_account_id")
-    defaults.set("  tok-123  ", forKey: "cloudflare_api_token")
+    try! secrets.write("  tok-123  ", account: "cloudflare_api_token")
 
     // Absent live-model key (existing users): migration-safe nova-3 default.
-    var built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults) as! CloudflareSTTEngine
+    var built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets) as! CloudflareSTTEngine
     assert(built.config.accountID == "acct-123", "Factory must pass trimmed account ID, got [\(built.config.accountID ?? "nil")]")
     assert(built.config.apiToken == "tok-123", "Factory must pass trimmed token")
     assert(
@@ -610,12 +611,12 @@ private func testCloudflareLiveFactoryDefaults() {
 
     // Blank live-model key: same safe default.
     defaults.set("   ", forKey: "cloudflare_live_model")
-    built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults) as! CloudflareSTTEngine
+    built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets) as! CloudflareSTTEngine
     assert(built.config.liveModel == CloudflareSTTConfig.defaultLiveModel, "Blank live model must default")
 
     // Stored value passes through trimmed.
     defaults.set("  nova-3  ", forKey: "cloudflare_live_model")
-    built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults) as! CloudflareSTTEngine
+    built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets) as! CloudflareSTTEngine
     assert(built.config.liveModel == "nova-3", "Stored live model must pass through trimmed, got [\(built.config.liveModel)]")
 
     defaults.removePersistentDomain(forName: suite)
