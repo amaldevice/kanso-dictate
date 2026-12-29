@@ -234,11 +234,6 @@ extension SpeechmaticsSTTEngine: LiveStreamingEngine {
     /// to the nearest region).
     public static let baseLiveURL = URL(string: "wss://global.rt.speechmatics.com/v2")!
 
-    /// Legacy static form of the graceful end-of-audio signal, without
-    /// a sequence number. Retained as public API (#74); the live path
-    /// uses `makeEndOfStreamMessage(lastSeqNo:)` below.
-    public static let endOfStreamMessage = "{\"message\":\"EndOfStream\"}"
-
     /// Speechmatics' graceful end-of-audio signal: sent on release; the
     /// server flushes remaining finals and answers `EndOfTranscript`,
     /// which (`isTerminalLiveEvent`) completes the bridge drain. Carries

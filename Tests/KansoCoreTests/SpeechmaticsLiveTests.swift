@@ -708,12 +708,7 @@ private func testSpeechmaticsLiveEndOfStreamDrain() async throws {
 }
 
 private func testSpeechmaticsEndOfStreamMessage() {
-    // #74: the legacy static form (no seq) is restored as public API;
-    // the seq-carrying form remains the used live path.
-    assert(
-        SpeechmaticsSTTEngine.endOfStreamMessage == "{\"message\":\"EndOfStream\"}",
-        "Legacy static EndOfStream form mismatch: \(SpeechmaticsSTTEngine.endOfStreamMessage)"
-    )
+    // #74: the seq-carrying form is the live path.
     // Zero transmitted frames -> last_seq_no 0 (sorted-keys literal).
     assert(
         SpeechmaticsSTTEngine.makeEndOfStreamMessage(lastSeqNo: 0) == "{\"last_seq_no\":0,\"message\":\"EndOfStream\"}",
