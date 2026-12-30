@@ -32,7 +32,7 @@ struct Report: Codable {
 }
 
 let models = URL(fileURLWithPath: ".build/benchmark-models", isDirectory: true)
-let engines = ["arbo-v7-soup50", "arbo-v4-distill", "whisperkit-base", "spacewave"]
+let engines = ["arbo-v7-soup50", "arbo-v4-distill", "whisperkit-base", "spacewave", "tinyasr"]
 
 func arboVariant(_ engine: String) -> WhistleModelVariant {
     let shipped = WhistleModelVariant.whistleID
@@ -127,6 +127,18 @@ func measure(_ engine: String, clips: [Clip], keywords: [String]) async throws -
         try await StreamingZipformer.download(to: directory)
         let zipformer = try StreamingZipformer(directory: directory)
         plain = { try zipformer.transcribe($0) }
+        modelLocation = { directory }
+    case "tinyasr":
+        let directory = models.appendingPathComponent("tinyasr", isDirectory: true)
+        func transcriber(_ keywords: [String]) -> Transcribe {
+            let tinyASR = TinyASREngine(config: TinyASRConfig(keywords: keywords, modelDirectory: directory))
+            return {
+                let wav = WAVWriter.createWAVData(from: $0, sampleRate: 16_000, channels: 1)
+                return try await tinyASR.transcribe(audioData: wav, language: "id", prompt: nil).text
+            }
+        }
+        plain = transcriber([])
+        if !keywords.isEmpty { biased = transcriber(keywords) }
         modelLocation = { directory }
     default:
         throw Failure("unknown engine \(engine); have \(engines.joined(separator: ", "))")
