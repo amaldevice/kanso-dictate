@@ -257,6 +257,12 @@ final class PushedCaptureEngine: AudioCaptureEngine, @unchecked Sendable {
     func prepare() {}
     func start() throws {}
     func stop() {}
+    private let changed = LockedBox<(@Sendable () -> Void)?>(nil)
+    func observeConfigurationChanges(_ handler: @escaping @Sendable () -> Void) {
+        changed.withLock { $0 = handler }
+    }
+    /// What AVAudioEngine does when the input device changes under it.
+    func changeConfiguration() { changed.value?() }
     func push(_ samples: [Float]) {
         guard !samples.isEmpty else { return }
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count))!

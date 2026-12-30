@@ -15,7 +15,7 @@ A minimalist, local-first macOS dictation assistant written in pure Swift 6 for 
 - **Cloud providers**: any OpenAI-compatible endpoint (Groq, OpenAI, Fireworks, Together, Ollama, self-hosted) plus first-class engines for Deepgram, Cloudflare Workers AI, AssemblyAI, Speechmatics, Mistral Voxtral, Gemini, ElevenLabs, and Rev.ai. Several stream live preview and opt-in live insertion over WebSocket. Per-provider models, billing, and live conditions differ — see [docs/providers.md](docs/providers.md).
 - **Provider switching**: switch engines in Settings without restarting the app. Batch transcription always remains the release-time paste and fallback; in preview mode the pasted text comes from the batch transcript.
 - **Clipboard-safe paste**: your previous clipboard is restored after dictation, tagged so clipboard managers ignore dictation fragments.
-- **Menu bar agent**: no Dock icon, light idle footprint, and a local dictation history with timestamps and one-click copy.
+- **Menu bar agent**: no Dock icon, light idle footprint, and a local dictation history (the newest 1,000 entries) with timestamps and one-click copy.
 - **Text polish**: batch transcripts get deterministic cleanup only (whitespace, capitalization). Live-inserted text is never edited after the fact.
 
 ## How dictation works

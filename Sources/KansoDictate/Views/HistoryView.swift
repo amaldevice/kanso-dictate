@@ -5,6 +5,8 @@ import KansoCore
 public struct HistoryView: View {
     @ObservedObject var coordinator: DictationCoordinator
 
+    @State private var clearError: String?
+
     public init(coordinator: DictationCoordinator) {
         self.coordinator = coordinator
     }
@@ -24,13 +26,20 @@ public struct HistoryView: View {
                         // The store is not observable; without this the
                         // cleared list stays on screen.
                         coordinator.objectWillChange.send()
-                        coordinator.historyStore.clear()
+                        clearError = coordinator.historyStore.clear()?.localizedDescription
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
             }
             .padding()
+
+            if let clearError {
+                Text("History could not be cleared on disk: \(clearError)")
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .padding(.horizontal)
+            }
 
             Divider()
 

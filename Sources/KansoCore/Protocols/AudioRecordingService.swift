@@ -21,6 +21,14 @@ public protocol ChunkedAudioRecordingService: AudioRecordingService {
 
 extension AudioRecorder: ChunkedAudioRecordingService {}
 
+/// Optional recording capability: telling the coordinator that capture was
+/// cut off while recording.
+public protocol InterruptibleAudioRecordingService: AudioRecordingService {
+    func setInterruptionHandler(_ handler: @escaping @Sendable () -> Void)
+}
+
+extension AudioRecorder: InterruptibleAudioRecordingService {}
+
 /// Optional recording capability for UI that reacts to the speaker's voice.
 public protocol AudioLevelProviding: Sendable {
     /// Current loudness, 0 (silence or not recording) to 1 (loud speech).
