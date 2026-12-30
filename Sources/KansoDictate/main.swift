@@ -151,7 +151,7 @@ if CommandLine.arguments.contains("--test-mic") {
         let app = NSApplication.shared
         app.setActivationPolicy(.regular)
         app.appearance = NSAppearance(named: .darkAqua)
-        let coordinator = DictationCoordinator()
+        let coordinator = DictationCoordinator(secrets: CachedSecretStore(KeychainSecretStore()))
         let windowManager = WindowManager()
         windowManager.openSettings(coordinator: coordinator)
         guard let window = windowManager.settingsWindow, let view = window.contentView else {

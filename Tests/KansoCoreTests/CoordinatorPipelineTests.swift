@@ -127,7 +127,7 @@ private func makeTestCoordinator(
     recorder: AudioRecordingService,
     engine: SpeechToTextEngine
 ) -> (coordinator: DictationCoordinator, historyStore: HistoryStore, cleanup: () -> Void) {
-    let pasteboard = NSPasteboard.withUniqueName()
+    let pasteboard = isolatedPasteboard()
     let tempHistoryURL = FileManager.default.temporaryDirectory
         .appendingPathComponent("test_pipeline_history_\(UUID().uuidString).json")
     let historyStore = HistoryStore(fileURL: tempHistoryURL)
@@ -354,7 +354,7 @@ private func makeInsertionCoordinator(
 
 @MainActor
 private func testLiveInsertionAppendsCommittedDeltasAndRestoresClipboard() async {
-    let pasteboard = NSPasteboard.withUniqueName()
+    let pasteboard = isolatedPasteboard()
     pasteboard.clearContents()
     pasteboard.setString("ORIGINAL", forType: .string)
     let frontmost = LockedBox<pid_t?>(100)
@@ -402,7 +402,7 @@ private func testLiveInsertionAppendsCommittedDeltasAndRestoresClipboard() async
 
 @MainActor
 private func testLiveInsertionFocusLossPausesAndSavesToHistory() async {
-    let pasteboard = NSPasteboard.withUniqueName()
+    let pasteboard = isolatedPasteboard()
     pasteboard.clearContents()
     pasteboard.setString("ORIGINAL", forType: .string)
     let frontmost = LockedBox<pid_t?>(100)
@@ -445,7 +445,7 @@ private func testLiveInsertionFocusLossPausesAndSavesToHistory() async {
 
 @MainActor
 private func testLiveInsertionStreamErrorRecordsPartialAsIncomplete() async {
-    let pasteboard = NSPasteboard.withUniqueName()
+    let pasteboard = isolatedPasteboard()
     pasteboard.clearContents()
     pasteboard.setString("ORIGINAL", forType: .string)
     let frontmost = LockedBox<pid_t?>(100)
@@ -489,7 +489,7 @@ private func errorMessage(_ state: DictationState) -> String? {
 
 @MainActor
 private func testFailedPasteKeepsTranscriptInHistory() async {
-    let pasteboard = NSPasteboard.withUniqueName()
+    let pasteboard = isolatedPasteboard()
     pasteboard.clearContents()
     pasteboard.setString("ORIGINAL", forType: .string)
     let engine = scriptedLiveEngine()
@@ -514,7 +514,7 @@ private func testFailedPasteKeepsTranscriptInHistory() async {
 @MainActor
 private func testFailedLivePasteKeepsFullTranscriptInHistory() async {
     for failingPaste in 1...2 {
-        let pasteboard = NSPasteboard.withUniqueName()
+        let pasteboard = isolatedPasteboard()
         pasteboard.clearContents()
         pasteboard.setString("ORIGINAL", forType: .string)
         let recorder = PipelineMockChunkRecorder(stubbedDuration: 3.0)
@@ -547,7 +547,7 @@ private func testFailedLivePasteKeepsFullTranscriptInHistory() async {
 private func testLiveInsertionStreamDeadBeforeTextFallsBackToBatch() async {
     enum Case: CaseIterable { case pasted, focusLost, batchFails }
     for scenario in Case.allCases {
-        let pasteboard = NSPasteboard.withUniqueName()
+        let pasteboard = isolatedPasteboard()
         pasteboard.clearContents()
         pasteboard.setString("ORIGINAL", forType: .string)
         let frontmost = LockedBox<pid_t?>(100)
@@ -712,7 +712,7 @@ private func testBatchPolishStandaloneIFollowsResultLanguage() async {
 
 @MainActor
 private func testLiveInsertionMicroTapInsertsNothing() async {
-    let pasteboard = NSPasteboard.withUniqueName()
+    let pasteboard = isolatedPasteboard()
     pasteboard.clearContents()
     pasteboard.setString("ORIGINAL", forType: .string)
     let frontmost = LockedBox<pid_t?>(100)
@@ -749,7 +749,7 @@ private func testLiveInsertionMicroTapInsertsNothing() async {
 /// re-running the joining rule under test.
 @MainActor
 private func testDeepgramShapedLiveInsertionReconstructsExactly() async {
-    let pasteboard = NSPasteboard.withUniqueName()
+    let pasteboard = isolatedPasteboard()
     pasteboard.clearContents()
     pasteboard.setString("ORIGINAL", forType: .string)
     let frontmost = LockedBox<pid_t?>(100)

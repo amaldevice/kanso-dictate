@@ -203,7 +203,7 @@ func uncancellableSleep(milliseconds: Int) async {
 @MainActor
 final class CoordinatorHarness {
     let recorder = SessionTaggedRecorder()
-    let pasteboard = NSPasteboard.withUniqueName()
+    let pasteboard = isolatedPasteboard()
     let pasted = LockedBox<[String]>([])
     let history: HistoryStore
     let coordinator: DictationCoordinator

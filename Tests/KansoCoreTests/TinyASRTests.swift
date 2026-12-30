@@ -75,7 +75,7 @@ private func testTinyASRPreferences() {
     let defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
     func engine() -> TinyASREngine {
-        DictationCoordinator.makeEngineFromPreferences(defaults: defaults) as! TinyASREngine
+        DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: InMemorySecretStore()) as! TinyASREngine
     }
 
     defaults.set("tinyasr", forKey: "stt_provider_mode")

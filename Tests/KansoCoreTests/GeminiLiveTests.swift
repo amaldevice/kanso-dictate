@@ -384,7 +384,8 @@ private func testGeminiLiveRequestShape() {
         uniqueKeysWithValues: (URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? [])
             .map { ($0.name, $0.value ?? "") }
     )
-    assert(items["key"] == "gemini-test-key", "Live must carry the trimmed key as ?key=, got \(items)")
+    assert(items["key"] == nil, "Live URL must not carry the key, got \(items)")
+    assert(!url.absoluteString.contains("gemini-test-key"), "Live URL must not contain the key value")
     assert(
         request.value(forHTTPHeaderField: "x-goog-api-key") == "gemini-test-key",
         "Live must carry the trimmed key header like batch"
@@ -881,32 +882,33 @@ private func testGeminiLiveEventParser() {
 private func testGeminiLiveFactoryDefaults() {
     let suite = "test.gemini.live.factory.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
+    let secrets = InMemorySecretStore()
     defaults.set(STTProviderMode.gemini.rawValue, forKey: "stt_provider_mode")
-    defaults.set("AIza-gemini-secret", forKey: "gemini_api_key")
+    try! secrets.write("AIza-gemini-secret", account: "gemini_api_key")
     defaults.set("my-custom-batch", forKey: "gemini_model")
 
     // Absent live-model key (existing users with a custom batch model):
     // the distinct live default applies and the batch choice is intact.
-    var built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults) as! GeminiSTTEngine
+    var built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets) as! GeminiSTTEngine
     assert(built.config.model == "my-custom-batch", "Factory must keep the custom batch model, got [\(built.config.model)]")
     assert(
         built.config.liveModel == "gemini-transcribe-live-1",
         "Absent live-model key must default to gemini-transcribe-live-1, got [\(built.config.liveModel)]"
     )
     assert(
-        DictationCoordinator.isLiveCapable(providerMode: .gemini, defaults: defaults),
+        DictationCoordinator.isLiveCapable(providerMode: .gemini, defaults: defaults, secrets: secrets),
         "Factory Gemini engine must be live-capable (generalized toggle gating)"
     )
 
     // Blank live-model key: same safe default.
     defaults.set("   ", forKey: "gemini_live_model")
-    built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults) as! GeminiSTTEngine
+    built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets) as! GeminiSTTEngine
     assert(built.config.liveModel == "gemini-transcribe-live-1", "Blank live model must default")
     assert(built.config.model == "my-custom-batch", "Blank live model must not disturb the batch model")
 
     // Stored override passes through trimmed; batch model unchanged.
     defaults.set("  my-custom-live  ", forKey: "gemini_live_model")
-    built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults) as! GeminiSTTEngine
+    built = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets) as! GeminiSTTEngine
     assert(built.config.liveModel == "my-custom-live", "Stored live model must pass through trimmed, got [\(built.config.liveModel)]")
     assert(built.config.model == "my-custom-batch", "Live override must not overwrite the batch model field")
 

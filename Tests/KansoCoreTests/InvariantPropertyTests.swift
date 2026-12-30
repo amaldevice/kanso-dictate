@@ -110,7 +110,7 @@ func clipboardInvariants() async {
     // Counterexample found: a session begun inside a one-shot paste's restore
     // delay took the dictated text for the user's clipboard.
     await Properties.check("the clipboard always returns to the user's last copy", cases: 120) { g in
-        let pasteboard = NSPasteboard.withUniqueName()
+        let pasteboard = isolatedPasteboard()
         defer { pasteboard.releaseGlobally() }
         func userCopies(_ text: String) { pasteboard.clearContents(); pasteboard.setString(text, forType: .string) }
         userCopies("user0")
@@ -134,7 +134,7 @@ func clipboardInvariants() async {
 
     // Counterexample found: the failure path skipped the restore.
     await Properties.check("a failed paste keystroke still restores the clipboard", cases: 10) { g in
-        let pasteboard = NSPasteboard.withUniqueName()
+        let pasteboard = isolatedPasteboard()
         defer { pasteboard.releaseGlobally() }
         pasteboard.clearContents()
         pasteboard.setString("user", forType: .string)

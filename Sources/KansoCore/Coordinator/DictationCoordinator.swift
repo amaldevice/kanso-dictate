@@ -36,6 +36,16 @@ public final class DictationCoordinator: ObservableObject {
     public nonisolated static let tinyASRLanguageDefaultsKey = "tinyasr_language"
     public nonisolated static let tinyASRKeywordsDefaultsKey = "tinyasr_keywords"
 
+    /// Reads a provider secret from `secrets`. A value that is missing or
+    /// unreadable falls back to the UserDefaults copy a failed migration
+    /// left behind, so a key is never dropped because the Keychain failed.
+    nonisolated static func secret(_ account: String, defaults: UserDefaults, secrets: SecretStore) -> String? {
+        if let stored = try? secrets.read(account: account), !stored.isEmpty {
+            return stored
+        }
+        return defaults.string(forKey: account)
+    }
+
     /// Resolves the live-insertion preference: the generalized key wins
     /// when present, otherwise the legacy Whistle-era value is preserved,
     /// otherwise off. Pure read — Settings `save()` completes the
@@ -113,6 +123,9 @@ public final class DictationCoordinator: ObservableObject {
     public let recorder: any AudioRecordingService
     public let injector: TextInjector
     public let historyStore: HistoryStore
+    /// Provider secrets for the engine factory. Settings writes through the
+    /// same store, so a saved key is used by the next engine build.
+    public let secrets: SecretStore
     @Published public var activeEngine: any SpeechToTextEngine
     private var pipelineGeneration: UInt64 = 0
     private var pipelineTask: Task<Void, Never>?
@@ -134,12 +147,14 @@ public final class DictationCoordinator: ObservableObject {
     public init(
         recorder: any AudioRecordingService = AudioRecorder(),
         injector: TextInjector = TextInjector(),
-        historyStore: HistoryStore = HistoryStore()
+        historyStore: HistoryStore = HistoryStore(),
+        secrets: SecretStore
     ) {
         self.recorder = recorder
         self.injector = injector
         self.historyStore = historyStore
-        self.activeEngine = Self.makeEngineFromPreferences()
+        self.secrets = secrets
+        self.activeEngine = Self.makeEngineFromPreferences(secrets: secrets)
         self.liveInsertionEnabled = Self.resolvedLiveInsertionEnabled()
     }
 
@@ -147,11 +162,13 @@ public final class DictationCoordinator: ObservableObject {
         recorder: any AudioRecordingService = AudioRecorder(),
         injector: TextInjector = TextInjector(),
         historyStore: HistoryStore = HistoryStore(),
+        secrets: SecretStore = InMemorySecretStore(),
         activeEngine: any SpeechToTextEngine
     ) {
         self.recorder = recorder
         self.injector = injector
         self.historyStore = historyStore
+        self.secrets = secrets
         self.activeEngine = activeEngine
         self.liveInsertionEnabled = Self.resolvedLiveInsertionEnabled()
     }
@@ -203,11 +220,12 @@ public final class DictationCoordinator: ObservableObject {
         }
     }
 
-    /// Factory method building an engine according to user preferences in `UserDefaults`.
-    nonisolated public static func makeEngineFromPreferences(defaults: UserDefaults = .standard) -> any SpeechToTextEngine {
+    /// Factory method building an engine according to user preferences in `UserDefaults`
+    /// and provider secrets in `secrets`.
+    nonisolated public static func makeEngineFromPreferences(defaults: UserDefaults = .standard, secrets: SecretStore) -> any SpeechToTextEngine {
         let rawMode = defaults.string(forKey: "stt_provider_mode") ?? STTProviderMode.remote.rawValue
         let mode = STTProviderMode(rawValue: rawMode) ?? .remote
-        return makeEngine(mode: mode, defaults: defaults)
+        return makeEngine(mode: mode, defaults: defaults, secrets: secrets)
     }
 
     /// Whether the engine the factory builds for `mode` conforms to
@@ -215,11 +233,11 @@ public final class DictationCoordinator: ObservableObject {
     /// decide live-insertion availability without a provider allowlist.
     /// Conditional future providers extend this by making their factory
     /// engine conform only when configured for streaming.
-    nonisolated public static func isLiveCapable(providerMode: STTProviderMode, defaults: UserDefaults = .standard) -> Bool {
-        isLiveCapable(makeEngine(mode: providerMode, defaults: defaults))
+    nonisolated public static func isLiveCapable(providerMode: STTProviderMode, defaults: UserDefaults = .standard, secrets: SecretStore) -> Bool {
+        isLiveCapable(makeEngine(mode: providerMode, defaults: defaults, secrets: secrets))
     }
 
-    nonisolated private static func makeEngine(mode: STTProviderMode, defaults: UserDefaults) -> any SpeechToTextEngine {
+    nonisolated private static func makeEngine(mode: STTProviderMode, defaults: UserDefaults, secrets: SecretStore) -> any SpeechToTextEngine {
         switch mode {
         case .local:
             let variant = defaults.string(forKey: "whisperkit_model_variant") ?? "openai_whisper-base"
@@ -254,7 +272,7 @@ public final class DictationCoordinator: ObservableObject {
             ))
         case .remote:
             let baseURLStr = defaults.string(forKey: "stt_base_url") ?? "https://api.groq.com/openai/v1"
-            let rawKey = defaults.string(forKey: "stt_api_key")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawKey = Self.secret("stt_api_key", defaults: defaults, secrets: secrets)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawModel = defaults.string(forKey: "stt_model") ?? "whisper-large-v3-turbo"
             let trimmedModel = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
             let config = OpenAICompatibleConfig(
@@ -289,7 +307,7 @@ public final class DictationCoordinator: ObservableObject {
             }
             return batchEngine
         case .gemini:
-            let rawKey = defaults.string(forKey: "gemini_api_key")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawKey = Self.secret("gemini_api_key", defaults: defaults, secrets: secrets)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawModel = defaults.string(forKey: "gemini_model") ?? GeminiSTTConfig.defaultModel
             let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
             // Distinct live-model key (#58): absent/blank falls back to the
@@ -303,7 +321,7 @@ public final class DictationCoordinator: ObservableObject {
             )
             return GeminiSTTEngine(config: config)
         case .deepgram:
-            let rawKey = defaults.string(forKey: "deepgram_api_key")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawKey = Self.secret("deepgram_api_key", defaults: defaults, secrets: secrets)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawModel = defaults.string(forKey: "deepgram_model") ?? DeepgramSTTConfig.defaultModel
             let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
             let config = DeepgramSTTConfig(
@@ -313,7 +331,7 @@ public final class DictationCoordinator: ObservableObject {
             return DeepgramSTTEngine(config: config)
         case .cloudflare:
             let rawAccountID = defaults.string(forKey: "cloudflare_account_id")?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let rawToken = defaults.string(forKey: "cloudflare_api_token")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawToken = Self.secret("cloudflare_api_token", defaults: defaults, secrets: secrets)?.trimmingCharacters(in: .whitespacesAndNewlines)
             // Absent/blank live-model key (existing users): migration-safe default.
             let rawLiveModel = defaults.string(forKey: cloudflareLiveModelDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let config = CloudflareSTTConfig(
@@ -323,7 +341,7 @@ public final class DictationCoordinator: ObservableObject {
             )
             return CloudflareSTTEngine(config: config)
         case .assemblyai:
-            let rawKey = defaults.string(forKey: "assemblyai_api_key")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawKey = Self.secret("assemblyai_api_key", defaults: defaults, secrets: secrets)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawModel = defaults.string(forKey: "assemblyai_model") ?? AssemblyAISTTConfig.defaultModel
             let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
             let config = AssemblyAISTTConfig(
@@ -332,7 +350,7 @@ public final class DictationCoordinator: ObservableObject {
             )
             return AssemblyAISTTEngine(config: config)
         case .speechmatics:
-            let rawKey = defaults.string(forKey: "speechmatics_api_key")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawKey = Self.secret("speechmatics_api_key", defaults: defaults, secrets: secrets)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawModel = defaults.string(forKey: "speechmatics_model") ?? SpeechmaticsSTTConfig.defaultModel
             let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
             let config = SpeechmaticsSTTConfig(
@@ -341,7 +359,7 @@ public final class DictationCoordinator: ObservableObject {
             )
             return SpeechmaticsSTTEngine(config: config)
         case .revai:
-            let rawKey = defaults.string(forKey: "revai_api_key")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawKey = Self.secret("revai_api_key", defaults: defaults, secrets: secrets)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawModel = defaults.string(forKey: "revai_model") ?? RevAISTTConfig.defaultModel
             let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
             let config = RevAISTTConfig(
@@ -350,7 +368,7 @@ public final class DictationCoordinator: ObservableObject {
             )
             return RevAISTTEngine(config: config)
         case .elevenlabs:
-            let rawKey = defaults.string(forKey: "elevenlabs_api_key")?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawKey = Self.secret("elevenlabs_api_key", defaults: defaults, secrets: secrets)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let rawModel = defaults.string(forKey: "elevenlabs_model") ?? ElevenLabsSTTConfig.defaultModel
             let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
             let config = ElevenLabsSTTConfig(
@@ -364,7 +382,7 @@ public final class DictationCoordinator: ObservableObject {
     /// Configures the active engine based on preferences in `UserDefaults`.
     public func configureEngineFromPreferences(defaults: UserDefaults = .standard) {
         liveInsertionEnabled = Self.resolvedLiveInsertionEnabled(defaults: defaults)
-        setEngine(Self.makeEngineFromPreferences(defaults: defaults))
+        setEngine(Self.makeEngineFromPreferences(defaults: defaults, secrets: secrets))
     }
 
     /// Starts audio recording for dictation. When the active engine streams

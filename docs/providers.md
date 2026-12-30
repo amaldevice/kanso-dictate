@@ -10,6 +10,7 @@ they appear.
 
   - Universal REST client supporting any endpoint implementing `/v1/audio/transcriptions` (Groq, OpenAI, Cloudflare, Ollama, self-hosted vLLM/LocalAI).
   - One-click presets for cheap drop-ins: Mistral Voxtral (`voxtral-mini-latest`), Fireworks AI (Whisper turbo), Together AI (Whisper Large v3).
+  - API keys and tokens live in the login Keychain (service `com.amaldevice.KansoDictate.secrets`); models, endpoints and account IDs stay in UserDefaults. Keys saved by older builds move to the Keychain on launch. Gemini sends its key only in the `x-goog-api-key` header; Rev.ai still takes its `access_token` in the URL, as its API requires.
   - Groq `whisper-large-v3-turbo` achieves sub-250ms round-trip transcription.
   - Multipart/form-data streaming constructed in memory with custom vocabulary prompt biasing and automatic endpoint URL normalization.
 

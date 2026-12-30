@@ -1014,7 +1014,7 @@ private func testSpeechmaticsCoordinatorPreviewBatchPaste() async {
         transport: transport,
         session: makeGeminiStubSession()
     )
-    let pasteboard = NSPasteboard.withUniqueName()
+    let pasteboard = isolatedPasteboard()
     pasteboard.clearContents()
     pasteboard.setString("ORIGINAL", forType: .string)
     let frontmost = LockedBox<pid_t?>(100)
@@ -1078,7 +1078,7 @@ private func testSpeechmaticsCoordinatorLiveInsertion() async {
         transport: transport,
         session: makeGeminiStubSession()
     )
-    let pasteboard = NSPasteboard.withUniqueName()
+    let pasteboard = isolatedPasteboard()
     pasteboard.clearContents()
     pasteboard.setString("ORIGINAL", forType: .string)
     let frontmost = LockedBox<pid_t?>(100)

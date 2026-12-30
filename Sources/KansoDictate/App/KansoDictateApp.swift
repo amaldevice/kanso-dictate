@@ -53,7 +53,7 @@ public final class WindowManager: ObservableObject {
         // cannot shrink below what the grouped form needs.
         window.minSize = NSSize(width: 520, height: 480)
         window.title = "Kanso Dictate - Settings"
-        window.contentView = NSHostingView(rootView: SettingsView(coordinator: activeCoordinator, onHotkeyChanged: { [weak self] trigger in
+        window.contentView = NSHostingView(rootView: SettingsView(coordinator: activeCoordinator, secrets: activeCoordinator?.secrets ?? KeychainSecretStore(), onHotkeyChanged: { [weak self] trigger in
             self?.hotkeyService?.setTrigger(trigger)
         }, onTriggerModeChanged: { [weak self] mode in
             self?.hotkeyService?.setTriggerMode(mode)
@@ -86,7 +86,13 @@ public struct KansoDictateApp: App {
     @State private var menuBarIcon: MenuBarIconAnimator
 
     public init() {
-        let coordinatorInstance = DictationCoordinator()
+        // Moves provider keys from UserDefaults into the Keychain before any
+        // engine is built. A key that cannot move stays in UserDefaults and in use.
+        let migrationFailures = SecretMigration.run(defaults: .standard, secrets: KeychainSecretStore())
+        for (account, error) in migrationFailures.sorted(by: { $0.key < $1.key }) {
+            NSLog("KansoDictate: could not move %@ to the Keychain: %@", account, String(describing: error))
+        }
+        let coordinatorInstance = DictationCoordinator(secrets: CachedSecretStore(KeychainSecretStore()))
         let windowManagerInstance = WindowManager(coordinator: coordinatorInstance)
         let hudInstance = FloatingHUDController(coordinator: coordinatorInstance)
         _coordinator = StateObject(wrappedValue: coordinatorInstance)

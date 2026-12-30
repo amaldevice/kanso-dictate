@@ -318,6 +318,13 @@ private func mzDefaults(_ values: [String: Any]) -> UserDefaults {
     return defaults
 }
 
+/// The Mistral key lives in the secret store, never in the defaults.
+private func mzSecrets() -> InMemorySecretStore {
+    let secrets = InMemorySecretStore()
+    try! secrets.write("mistral-test-key", account: "stt_api_key")
+    return secrets
+}
+
 private func mzRemoteDefaults(
     baseURL: String = "https://api.mistral.ai/v1",
     model: String = "voxtral-mini-latest",
@@ -327,7 +334,6 @@ private func mzRemoteDefaults(
     var values: [String: Any] = [
         "stt_provider_mode": STTProviderMode.remote.rawValue,
         "stt_base_url": baseURL,
-        "stt_api_key": "mistral-test-key",
         "stt_model": model,
     ]
     if let realtimeEnabled { values["mistral_realtime_enabled"] = realtimeEnabled }
@@ -336,26 +342,27 @@ private func mzRemoteDefaults(
 }
 
 private func testMistralCapabilityGating() {
+    let secrets = mzSecrets()
     // Batch preset defaults (Mistral preset one-click fill): plain batch
     // engine, live capability does NOT silently attach.
     let batchDefaults = mzRemoteDefaults()
-    let batchEngine = DictationCoordinator.makeEngineFromPreferences(defaults: batchDefaults)
+    let batchEngine = DictationCoordinator.makeEngineFromPreferences(defaults: batchDefaults, secrets: secrets)
     assert(batchEngine is OpenAICompatibleSTTEngine, "Batch preset must build the plain OpenAI-compatible engine, got \(type(of: batchEngine))")
     assert(!(batchEngine is MistralRealtimeSTTEngine), "Batch preset must not build the realtime engine")
     assert(!DictationCoordinator.isLiveCapable(batchEngine), "Batch preset model must stay batch-only")
     assert(
-        !DictationCoordinator.isLiveCapable(providerMode: .remote, defaults: batchDefaults),
+        !DictationCoordinator.isLiveCapable(providerMode: .remote, defaults: batchDefaults, secrets: secrets),
         "Settings capability query must report batch-only for the batch preset"
     )
 
     // Explicit realtime selection on the Mistral endpoint: live-capable
     // realtime engine, distinct identifier from the batch engine.
     let realtimeDefaults = mzRemoteDefaults(realtimeEnabled: true, realtimeModel: mzRealtimeModel)
-    let realtimeEngine = DictationCoordinator.makeEngineFromPreferences(defaults: realtimeDefaults)
+    let realtimeEngine = DictationCoordinator.makeEngineFromPreferences(defaults: realtimeDefaults, secrets: secrets)
     assert(realtimeEngine is MistralRealtimeSTTEngine, "Realtime selection must build MistralRealtimeSTTEngine, got \(type(of: realtimeEngine))")
     assert(DictationCoordinator.isLiveCapable(realtimeEngine), "Realtime-configured engine must be live-capable")
     assert(
-        DictationCoordinator.isLiveCapable(providerMode: .remote, defaults: realtimeDefaults),
+        DictationCoordinator.isLiveCapable(providerMode: .remote, defaults: realtimeDefaults, secrets: secrets),
         "Settings capability query must report live-capable for the realtime selection"
     )
     assert(
@@ -374,14 +381,14 @@ private func testMistralCapabilityGating() {
         realtimeEnabled: true,
         realtimeModel: mzRealtimeModel
     )
-    let groqEngine = DictationCoordinator.makeEngineFromPreferences(defaults: groqDefaults)
+    let groqEngine = DictationCoordinator.makeEngineFromPreferences(defaults: groqDefaults, secrets: secrets)
     assert(groqEngine is OpenAICompatibleSTTEngine && !(groqEngine is MistralRealtimeSTTEngine), "Non-Mistral endpoints must stay batch-only")
     assert(!DictationCoordinator.isLiveCapable(groqEngine), "Non-Mistral endpoint must not be live-capable")
 
     // Realtime opted in on Mistral but the model field still names the
     // batch model: batch behaviour exactly (live must not silently attach).
     let wrongModelDefaults = mzRemoteDefaults(realtimeEnabled: true, realtimeModel: "voxtral-mini-latest")
-    let wrongModelEngine = DictationCoordinator.makeEngineFromPreferences(defaults: wrongModelDefaults)
+    let wrongModelEngine = DictationCoordinator.makeEngineFromPreferences(defaults: wrongModelDefaults, secrets: secrets)
     assert(!(wrongModelEngine is MistralRealtimeSTTEngine), "Batch model in the realtime field must not attach live")
     assert(!DictationCoordinator.isLiveCapable(wrongModelEngine), "Batch model selection must stay batch-only")
 
@@ -390,7 +397,7 @@ private func testMistralCapabilityGating() {
         baseURL: STTRemotePreset.fireworks.baseURL.absoluteString,
         model: STTRemotePreset.fireworks.model
     )
-    let fireworksEngine = DictationCoordinator.makeEngineFromPreferences(defaults: fireworksDefaults)
+    let fireworksEngine = DictationCoordinator.makeEngineFromPreferences(defaults: fireworksDefaults, secrets: secrets)
     assert(!DictationCoordinator.isLiveCapable(fireworksEngine), "Fireworks preset must stay batch-only")
 
     // Batch preset model unchanged (the realtime model is selected
@@ -654,10 +661,11 @@ private func testMistralEventParser() {
 // MARK: - Batch regression
 
 private func testMistralBatchPathUnchanged() async throws {
+    let secrets = mzSecrets()
     // The factory's batch engine for the Mistral preset is the plain
     // OpenAI-compatible engine with the exact pre-#57 request shape.
     let batchDefaults = mzRemoteDefaults()
-    let factoryEngine = DictationCoordinator.makeEngineFromPreferences(defaults: batchDefaults)
+    let factoryEngine = DictationCoordinator.makeEngineFromPreferences(defaults: batchDefaults, secrets: secrets)
     guard let batchEngine = factoryEngine as? OpenAICompatibleSTTEngine else {
         assertionFailure("Batch preset must build OpenAICompatibleSTTEngine, got \(type(of: factoryEngine))")
         return

@@ -94,11 +94,12 @@ private func testHotwordsAndVariants() {
 
     let suite = "test.peel.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suite)!
+    let secrets = InMemorySecretStore()
     defer { defaults.removePersistentDomain(forName: suite) }
     defaults.set("peel", forKey: "stt_provider_mode")
     defaults.set("46mb", forKey: DictationCoordinator.peelModelVariantDefaultsKey)
     defaults.set("Kanso\n\n Amal ", forKey: DictationCoordinator.peelKeywordsDefaultsKey)
-    let engine = DictationCoordinator.makeEngineFromPreferences(defaults: defaults) as? PeelListenEngine
+    let engine = DictationCoordinator.makeEngineFromPreferences(defaults: defaults, secrets: secrets) as? PeelListenEngine
     assert(engine?.config.variant == .compact && engine?.config.keywords == ["Kanso", "Amal"])
     assert(engine?.isLocal == true)
     print("✔ Peel Listen keywords, variants and preferences verified")

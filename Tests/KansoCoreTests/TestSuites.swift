@@ -12,6 +12,7 @@ let testSuites: [(name: String, run: @MainActor () async throws -> Void)] = [
     ("TriggerAndPolish", { runTriggerAndPolishTests() }),
     ("HUDStateMachine", { runHUDStateMachineTests() }),
     ("AudioRecorderState", { await runAudioRecorderStateTests() }),
+    ("SecretStore", { runSecretStoreTests() }),
     ("PermissionPolling", { await runPermissionPollingTests() }),
     ("BatchJobPolling", { try await runBatchJobPollingTests() }),
     ("EventTapStateMachine", { await runEventTapStateMachineTests() }),

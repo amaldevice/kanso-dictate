@@ -497,7 +497,7 @@ private func testDeepgramLiveRecordedFinalsReconstructExactly() async throws {
 
     transport.deliver(deepgramResultsMessage(transcript: "Turn off the", isFinal: true))
     transport.deliver(deepgramResultsMessage(transcript: "lights pleas", isFinal: false))
-    _ = await dgPollPeek(session) { $0.committedDelta == "Turn off the" }
+    _ = await dgPollPeek(session) { $0.committedDelta == "Turn off the" && $0.pendingText == "lights pleas" }
     step = try await session.process(chunk: [0.1])
     assert(step.committedDelta == "Turn off the", "First final mismatch: [\(step.committedDelta)]")
     assert(step.pendingText == "lights pleas", "Next-segment interim must stay pending, got [\(step.pendingText)]")

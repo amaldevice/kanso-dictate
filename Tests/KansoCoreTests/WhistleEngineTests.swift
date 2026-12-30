@@ -1177,7 +1177,7 @@ private func testWhistleVariantSwitchDeferredMidLiveInsertion() async throws {
     let engineB = WhistleEngine(config: WhistleConfig(variant: variantB), actor: sharedActor)
 
     let recorder = VariantSwitchMockRecorder()
-    let pasteboard = NSPasteboard.withUniqueName()
+    let pasteboard = isolatedPasteboard()
     let injector = TextInjector(
         restoreDelayMs: 50,
         pasteboard: pasteboard,
@@ -1410,7 +1410,7 @@ private func testWhistleARBOLivePreviewInsertionAndBatchPaste() async throws {
     // Mode 1: Live Preview (HUD preview updates, final batch text is pasted on release).
     do {
         let recorder = VariantSwitchMockRecorder()
-        let pasteboard = NSPasteboard.withUniqueName()
+        let pasteboard = isolatedPasteboard()
         let injector = TextInjector(restoreDelayMs: 50, pasteboard: pasteboard, frontmostPIDProvider: { 4242 })
         let historyURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("kanso-whistle-arbo-preview-\(UUID().uuidString).json")
@@ -1451,7 +1451,7 @@ private func testWhistleARBOLivePreviewInsertionAndBatchPaste() async throws {
     let batchCountBeforeInsert = runtime.transcribeCount
     do {
         let recorder = VariantSwitchMockRecorder()
-        let pasteboard = NSPasteboard.withUniqueName()
+        let pasteboard = isolatedPasteboard()
         let injector = TextInjector(restoreDelayMs: 50, pasteboard: pasteboard, frontmostPIDProvider: { 4242 })
         let historyURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("kanso-whistle-arbo-insert-\(UUID().uuidString).json")

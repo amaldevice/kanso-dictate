@@ -968,7 +968,7 @@ private func testAssemblyAICoordinatorPreviewBatchPaste() async {
         transport: transport,
         session: makeGeminiStubSession()
     )
-    let pasteboard = NSPasteboard.withUniqueName()
+    let pasteboard = isolatedPasteboard()
     pasteboard.clearContents()
     pasteboard.setString("ORIGINAL", forType: .string)
     let frontmost = LockedBox<pid_t?>(100)
@@ -1011,6 +1011,8 @@ private func testAssemblyAICoordinatorPreviewBatchPaste() async {
     assert(historyStore.records.first?.text == "AssemblyAI batch words.", "History must hold the batch text")
     assert(historyStore.records.first?.isIncomplete == false, "Batch success must not be incomplete")
     assert(StubURLProtocol.requestCount == 3, "Exactly the upload+create+poll batch calls expected, got \(StubURLProtocol.requestCount)")
+    // A batch paste restores the clipboard shortly after reaching .idle.
+    await aaiCoordinatorPollUntil { pasteboard.string(forType: .string) == "ORIGINAL" }
     assert(pasteboard.string(forType: .string) == "ORIGINAL", "Clipboard must be restored after batch paste")
 }
 
@@ -1024,7 +1026,7 @@ private func testAssemblyAICoordinatorLiveInsertion() async {
         transport: transport,
         session: makeGeminiStubSession()
     )
-    let pasteboard = NSPasteboard.withUniqueName()
+    let pasteboard = isolatedPasteboard()
     pasteboard.clearContents()
     pasteboard.setString("ORIGINAL", forType: .string)
     let frontmost = LockedBox<pid_t?>(100)
