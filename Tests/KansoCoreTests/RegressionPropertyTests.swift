@@ -215,7 +215,7 @@ private func providerRegressions() async {
         defer { defaults.removePersistentDomain(forName: suite) }
         let pad = { (g: inout SeededGenerator, s: String) in g.pick(padding) + s + g.pick(padding) }
         let audio = Data([1, 2])
-        let mode = g.pick(STTProviderMode.allCases.filter { $0 != .local && $0 != .whistle && $0 != .peel })
+        let mode = g.pick(STTProviderMode.allCases.filter { $0 != .local && $0 != .whistle && $0 != .peel && $0 != .tinyasr })
         defaults.set(mode.rawValue, forKey: "stt_provider_mode")
         for key in ["stt_api_key", "gemini_api_key", "deepgram_api_key", "cloudflare_api_token", "assemblyai_api_key",
                     "speechmatics_api_key", "revai_api_key", "elevenlabs_api_key"] {

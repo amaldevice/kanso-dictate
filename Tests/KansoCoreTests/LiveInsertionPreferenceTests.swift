@@ -180,6 +180,7 @@ private func testLiveCapableGatingByEngine() {
 
 private func testLiveCapableGatingByProviderMode() {
     // The factory-built engine for each mode decides capability: Whistle,
+    // Peel Listen, TinyASR,
     // Deepgram (#53), Cloudflare (#62, Deepgram over the Workers AI
     // route), AssemblyAI (#55, v3 streaming), Speechmatics (#56,
     // realtime WebSocket), Gemini (#58, Gemini Live API), and
@@ -190,7 +191,7 @@ private func testLiveCapableGatingByProviderMode() {
     defer { defaults.removePersistentDomain(forName: suite) }
     let secrets = InMemorySecretStore()
     for mode in STTProviderMode.allCases {
-        let expected = mode == .whistle || mode == .peel || mode == .deepgram || mode == .cloudflare || mode == .assemblyai || mode == .speechmatics || mode == .gemini || mode == .elevenlabs || mode == .revai
+        let expected = mode == .whistle || mode == .peel || mode == .tinyasr || mode == .deepgram || mode == .cloudflare || mode == .assemblyai || mode == .speechmatics || mode == .gemini || mode == .elevenlabs || mode == .revai
         let capable = DictationCoordinator.isLiveCapable(providerMode: mode, defaults: defaults, secrets: secrets)
         assert(
             capable == expected,

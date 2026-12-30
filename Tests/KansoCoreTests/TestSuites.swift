@@ -7,6 +7,7 @@ let testSuites: [(name: String, run: @MainActor () async throws -> Void)] = [
     ("WhisperActorState", { try await runWhisperActorStateTests() }),
     ("WhistleEngine", { try await runWhistleEngineTests() }),
     ("PeelListen", { try await runPeelListenTests() }),
+    ("TinyASR", { try await runTinyASRTests() }),
     ("LiveInsertion", { try await runLiveInsertionTests() }),
     ("TriggerAndPolish", { runTriggerAndPolishTests() }),
     ("HUDStateMachine", { runHUDStateMachineTests() }),

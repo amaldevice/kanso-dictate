@@ -6,6 +6,7 @@ public enum STTProviderMode: String, Codable, Sendable, CaseIterable {
     case local
     case whistle
     case peel
+    case tinyasr
     case gemini
     case deepgram
     case cloudflare
