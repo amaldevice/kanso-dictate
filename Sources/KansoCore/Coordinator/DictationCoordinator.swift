@@ -32,6 +32,9 @@ public final class DictationCoordinator: ObservableObject {
     public nonisolated static let whistleModelVariantDefaultsKey = "whistle_model_variant"
     public nonisolated static let peelModelVariantDefaultsKey = "peel_model_variant"
     public nonisolated static let peelKeywordsDefaultsKey = "peel_keywords"
+    public nonisolated static let tinyASRModelVariantDefaultsKey = "tinyasr_model_variant"
+    public nonisolated static let tinyASRLanguageDefaultsKey = "tinyasr_language"
+    public nonisolated static let tinyASRKeywordsDefaultsKey = "tinyasr_keywords"
 
     /// Resolves the live-insertion preference: the generalized key wins
     /// when present, otherwise the legacy Whistle-era value is preserved,
@@ -242,6 +245,12 @@ public final class DictationCoordinator: ObservableObject {
             return PeelListenEngine(config: PeelListenConfig(
                 variant: .variant(forID: defaults.string(forKey: peelModelVariantDefaultsKey)),
                 keywords: WhistleConfig.parseKeywords(defaults.string(forKey: peelKeywordsDefaultsKey) ?? "")
+            ))
+        case .tinyasr:
+            return TinyASREngine(config: TinyASRConfig(
+                variant: .variant(forID: defaults.string(forKey: tinyASRModelVariantDefaultsKey)),
+                language: defaults.string(forKey: tinyASRLanguageDefaultsKey),
+                keywords: WhistleConfig.parseKeywords(defaults.string(forKey: tinyASRKeywordsDefaultsKey) ?? "")
             ))
         case .remote:
             let baseURLStr = defaults.string(forKey: "stt_base_url") ?? "https://api.groq.com/openai/v1"

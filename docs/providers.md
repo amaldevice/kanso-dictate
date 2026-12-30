@@ -34,6 +34,29 @@ scripts/fetch-sherpa-onnx.sh
 KANSO_PEEL_SMOKE_WAV=/path/to/speech.wav swift run KansoCoreTests --suites PeelListen
 ```
 
+## TinyASR (local, Indonesian and English)
+
+[TinyASR](https://github.com/dkaraush/tinyasr) runs on the CPU; audio never leaves the Mac. The model downloads once, pinned by revision and SHA-256.
+
+| Variant | Download | Languages |
+|---|---|---|
+| Indonesian / Malay (`id-ms`, default) | 33 MB | `id` (default), `ms` |
+| English / Spanish / Italian / Portuguese (`en-es-it-pt`) | 34 MB | `en` (default), `es`, `it`, `pt` |
+
+- **No auto-detection.** Language Override picks one of the variant's languages; blank or unsupported means its default.
+- **Live preview/insertion:** the sentence in progress is shown as unconfirmed. It is committed (and inserted) once TinyASR hears that you have finished it, usually at a pause, or after 3 seconds of silence.
+- **Cut-off recordings:** TinyASR marks speech that stops mid-sentence with "..."; Kanso removes it.
+- **Accuracy** is not yet measured here. Upstream reports 5.9% word error rate for Indonesian on FLEURS.
+- **Building:** `scripts/build-app.sh` compiles the library from a pinned commit and needs Rust 1.85 or newer. `swift build` and the tests do not.
+- **Licences:** library and models Apache-2.0, Silero VAD MIT; see `ThirdPartyLicenses/`.
+
+**Smoke test** with the real library and models (downloaded on first run; use any 16 kHz mono 16-bit WAV, set `KANSO_TINYASR_VARIANT=en-es-it-pt` for English, and set `KANSO_TINYASR_MODEL_DIR` to keep the models out of the app's own model folder):
+
+```sh
+scripts/fetch-tinyasr.sh
+KANSO_TINYASR_SMOKE_WAV=/path/to/speech.wav swift run KansoCoreTests --suites TinyASR
+```
+
 ## Deepgram
 
 Deepgram ($200 credit; live preview, plus the same opt-in live insertion as Whistle).

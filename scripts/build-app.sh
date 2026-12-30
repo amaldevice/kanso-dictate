@@ -33,6 +33,7 @@ BUNDLE_DIR=".build/bin/${APP_NAME}.app"
 IDENTITY="${KANSO_CODESIGN_IDENTITY:-}"
 
 ./scripts/fetch-sherpa-onnx.sh
+./scripts/fetch-tinyasr.sh
 
 echo "==> Building ${APP_NAME} (${CONFIGURATION})..."
 # Package only the app product: compiling every product would also build the
@@ -56,7 +57,8 @@ cp "ThirdPartyLicenses/CactusCompute-LICENSE.txt" "${BUNDLE_DIR}/Contents/Resour
 cp "ThirdPartyLicenses/CactusCompute-NOTICE.txt" "${BUNDLE_DIR}/Contents/Resources/CactusCompute-NOTICE.txt"
 cp "ThirdPartyLicenses/ARBO-whistle-id-NOTICE.txt" "${BUNDLE_DIR}/Contents/Resources/"
 cp ThirdPartyLicenses/PeelListen-*.txt "${BUNDLE_DIR}/Contents/Resources/"
-cp .build/sherpa-onnx/lib/*.dylib "${BUNDLE_DIR}/Contents/Frameworks/"
+cp ThirdPartyLicenses/TinyASR-*.txt "${BUNDLE_DIR}/Contents/Resources/"
+cp .build/sherpa-onnx/lib/*.dylib .build/tinyasr/lib/*.dylib "${BUNDLE_DIR}/Contents/Frameworks/"
 
 KEYCHAIN_ARGS=()
 if [[ -n "${KANSO_CODESIGN_KEYCHAIN:-}" ]]; then

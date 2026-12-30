@@ -4,7 +4,7 @@ Development documentation extracted from the README so the README stays focused 
 
 ## Build from Source
 
-Prerequisites: macOS 14+ on Apple Silicon with Xcode Command Line Tools installed (`xcode-select --install`).
+Prerequisites: macOS 14+ on Apple Silicon with Xcode Command Line Tools installed (`xcode-select --install`) and, for packaging the app, [Rust](https://rustup.rs) 1.85 or newer (it builds TinyASR).
 
 ```bash
 # Clone the repository
@@ -110,6 +110,7 @@ kanso-dictate/
 │   ├── build-dmg.sh                            # Drag-to-Applications DMG packager
 │   ├── fetch-cactus.sh                         # Pinned Cactus engine fetch + SHA-256 verification
 │   ├── fetch-sherpa-onnx.sh                    # Pinned sherpa-onnx runtime for Peel Listen (run by build-app.sh)
+│   ├── fetch-tinyasr.sh                        # Builds the pinned TinyASR library, needs Rust (run by build-app.sh)
 │   └── make-icon.swift                         # Art → masked .icns icon pipeline
 ├── Sources/
 │   ├── KansoCore/                              # Core domain & infrastructure library
@@ -123,6 +124,8 @@ kanso-dictate/
 │   │   │   ├── WhisperKitEngine.swift          # Local Apple Neural Engine CoreML engine
 │   │   │   ├── PeelListenEngine.swift          # Local English CPU model (+ live streaming)
 │   │   │   ├── SherpaOnnxLibrary.swift         # sherpa-onnx loader and native runtime for Peel Listen
+│   │   │   ├── TinyASREngine.swift             # Local Indonesian/English CPU model (+ live streaming)
+│   │   │   ├── TinyASRLibrary.swift            # TinyASR loader and native runtime
 │   │   │   └── WhistleEngine.swift             # Local 16.9MB CPU speech model (+ live streaming)
 │   │   ├── Hotkey/
 │   │   │   └── EventTapManager.swift           # CGEventTap Right Option PTT listener

@@ -34,6 +34,9 @@ public final class SettingsViewModel: ObservableObject {
     @Published public var whistleKeywords: String
     @Published public var peelModelVariant: String
     @Published public var peelKeywords: String
+    @Published public var tinyASRModelVariant: String
+    @Published public var tinyASRLanguage: String
+    @Published public var tinyASRKeywords: String
     @Published public var liveInsertionEnabled: Bool
     @Published public var pttTrigger: PTTTriggerKey
     @Published public var triggerMode: PTTTriggerMode
@@ -83,6 +86,11 @@ public final class SettingsViewModel: ObservableObject {
             forID: UserDefaults.standard.string(forKey: DictationCoordinator.peelModelVariantDefaultsKey)
         ).id
         self.peelKeywords = UserDefaults.standard.string(forKey: DictationCoordinator.peelKeywordsDefaultsKey) ?? ""
+        self.tinyASRModelVariant = TinyASRVariant.variant(
+            forID: UserDefaults.standard.string(forKey: DictationCoordinator.tinyASRModelVariantDefaultsKey)
+        ).id
+        self.tinyASRLanguage = UserDefaults.standard.string(forKey: DictationCoordinator.tinyASRLanguageDefaultsKey) ?? ""
+        self.tinyASRKeywords = UserDefaults.standard.string(forKey: DictationCoordinator.tinyASRKeywordsDefaultsKey) ?? ""
         self.liveInsertionEnabled = DictationCoordinator.resolvedLiveInsertionEnabled()
     }
 
@@ -148,6 +156,54 @@ public final class SettingsViewModel: ObservableObject {
         } catch {
             guard selectedPeelVariant == variant else { return }
             peelModelStatusText = "\(error.localizedDescription) Use the button to retry."
+        }
+    }
+
+    @Published public var tinyASRModelStatusText: String = "Checking model…"
+    @Published public var tinyASRModelStatus: TinyASRModelDownloader.ModelStatus?
+    @Published private(set) var tinyASRDownloadingVariantID: String?
+
+    public var selectedTinyASRVariant: TinyASRVariant { .variant(forID: tinyASRModelVariant) }
+
+    public var tinyASRDownloadButtonTitle: String {
+        if tinyASRDownloadingVariantID == tinyASRModelVariant { return "Downloading…" }
+        return tinyASRModelStatus == .ready ? "Model Downloaded" : "Download Model Now"
+    }
+
+    /// Hash-verifies the selected variant's files off the main actor; a stale
+    /// answer for a previously selected variant is dropped.
+    public func refreshTinyASRModelStatus() async {
+        let variant = selectedTinyASRVariant
+        tinyASRModelStatus = nil
+        tinyASRModelStatusText = "Checking model…"
+        let status = await Task.detached {
+            TinyASRModelDownloader.modelStatus(config: TinyASRConfig(variant: variant))
+        }.value
+        guard selectedTinyASRVariant == variant else { return }
+        tinyASRModelStatus = status
+        switch status {
+        case .ready:
+            tinyASRModelStatusText = "Model downloaded and verified (\(variant.approximateSize), on this Mac)."
+        case .missing:
+            tinyASRModelStatusText = "Model not downloaded yet — it downloads once (\(variant.approximateSize)) on your first TinyASR dictation, or use the button below."
+        case .invalid:
+            tinyASRModelStatusText = "A model file is corrupt — download again to repair it."
+        }
+    }
+
+    public func downloadTinyASRModel() async {
+        guard tinyASRDownloadingVariantID == nil else { return }
+        let variant = selectedTinyASRVariant
+        tinyASRDownloadingVariantID = variant.id
+        tinyASRModelStatusText = "Downloading \(variant.displayName) (\(variant.approximateSize))…"
+        defer { tinyASRDownloadingVariantID = nil }
+        do {
+            try await TinyASRModelDownloader.ensureModelDownloaded(config: TinyASRConfig(variant: variant))
+            guard selectedTinyASRVariant == variant else { return }
+            await refreshTinyASRModelStatus()
+        } catch {
+            guard selectedTinyASRVariant == variant else { return }
+            tinyASRModelStatusText = "\(error.localizedDescription) Use the button to retry."
         }
     }
 
@@ -256,6 +312,9 @@ public final class SettingsViewModel: ObservableObject {
         UserDefaults.standard.set(whistleKeywords, forKey: "whistle_keywords")
         UserDefaults.standard.set(peelModelVariant, forKey: DictationCoordinator.peelModelVariantDefaultsKey)
         UserDefaults.standard.set(peelKeywords, forKey: DictationCoordinator.peelKeywordsDefaultsKey)
+        UserDefaults.standard.set(tinyASRModelVariant, forKey: DictationCoordinator.tinyASRModelVariantDefaultsKey)
+        UserDefaults.standard.set(tinyASRLanguage, forKey: DictationCoordinator.tinyASRLanguageDefaultsKey)
+        UserDefaults.standard.set(tinyASRKeywords, forKey: DictationCoordinator.tinyASRKeywordsDefaultsKey)
         UserDefaults.standard.set(liveInsertionEnabled, forKey: DictationCoordinator.liveInsertionEnabledDefaultsKey)
         // Complete the #54 migration: the generalized key now carries the
         // choice, so the Whistle-era key is no longer consulted.
@@ -323,6 +382,7 @@ public struct SettingsView: View {
                         Text("Local (WhisperKit CoreML)").tag(STTProviderMode.local)
                         Text("Whistle (Local)").tag(STTProviderMode.whistle)
                         Text("Peel Listen 1 (Local, English)").tag(STTProviderMode.peel)
+                        Text("TinyASR (Local)").tag(STTProviderMode.tinyasr)
                         Divider()
                         Text("Gemini (Free Tier)").tag(STTProviderMode.gemini)
                         Text("Deepgram (Free Tier)").tag(STTProviderMode.deepgram)
@@ -578,6 +638,51 @@ public struct SettingsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                     Text("English only. Runs 100% locally on the CPU with Peel Listen 1. Live text is confirmed one sentence at a time, when you pause. Numbers are written as words.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                } else if viewModel.providerMode == .tinyasr {
+                    let selectedVariant = viewModel.selectedTinyASRVariant
+                    Picker("Model Variant:", selection: $viewModel.tinyASRModelVariant) {
+                        ForEach(TinyASRVariant.allCases) { variant in
+                            Text("\(variant.displayName) (\(variant.approximateSize))").tag(variant.id)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                    .onChange(of: viewModel.tinyASRModelVariant) { viewModel.save() }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(viewModel.tinyASRModelStatusText)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .task(id: viewModel.tinyASRModelVariant) { await viewModel.refreshTinyASRModelStatus() }
+
+                        Button(viewModel.tinyASRDownloadButtonTitle) {
+                            Task { await viewModel.downloadTinyASRModel() }
+                        }
+                        .disabled(viewModel.tinyASRDownloadingVariantID != nil || viewModel.tinyASRModelStatus == .ready)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    TextField(
+                        "Language Override (blank = \(selectedVariant.supportedLanguages[0])):",
+                        text: $viewModel.tinyASRLanguage
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .onChange(of: viewModel.tinyASRLanguage) { viewModel.save() }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Keywords to favour, one per line (names, places, jargon):")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        TextEditor(text: $viewModel.tinyASRKeywords)
+                            .font(.body)
+                            .frame(height: 64)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
+                            .onChange(of: viewModel.tinyASRKeywords) { viewModel.save() }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Text("Runs 100% locally on the CPU with TinyASR. Supported languages: \(selectedVariant.supportedLanguages.joined(separator: ", ")). There is no auto-detection. Live text is confirmed one sentence at a time, when you pause.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 } else {
