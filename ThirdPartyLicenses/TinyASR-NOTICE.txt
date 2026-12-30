@@ -1,0 +1,12 @@
+TinyASR (https://github.com/dkaraush/tinyasr)
+
+The library and its model files are licensed under the Apache License 2.0; see
+TinyASR-Apache-2.0-LICENSE.txt. The library is built from source when the app is
+packaged; the models are downloaded from
+https://huggingface.co/TelegramMessenger/TinyASR on first use.
+
+The models were trained primarily on YODAS v3 (ESPnet, CC BY 3.0), a corpus of
+Creative Commons-licensed YouTube audio; see its dataset card for attribution.
+
+Voice activity detection uses Silero VAD (MIT); see
+PeelListen-SileroVAD-LICENSE.txt.

@@ -11,7 +11,7 @@ A minimalist, local-first macOS dictation assistant written in pure Swift 6 for 
 ## Features
 
 - **Push to talk**: hold `Right Option` to speak, release to transcribe and type at the cursor. Accidental taps under 300 ms are discarded. Optional tap-to-toggle mode in Settings for hands-free dictation.
-- **Local engines**: Whistle and WhisperKit (offline, Neural Engine) run entirely on your Mac. Whistle supports two selectable variants in Settings — the default 16.9 MB model (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`; recommended for English) and an Indonesian ARBO `whistle-id` variant (29.35 MB, `id` and `en`, temporary pin pending benchmark/license confirmation in #81/#82). **Peel Listen 1** (English only, 48 or 73 MB) is a larger, CPU-only alternative. All three support live preview in the HUD; Whistle and Peel Listen also support live insertion.
+- **Local engines**: Whistle and WhisperKit (offline, Neural Engine) run entirely on your Mac. Whistle supports two selectable variants in Settings — the default 16.9 MB model (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`; recommended for English) and an Indonesian ARBO `whistle-id` variant (29.35 MB, `id` and `en`, temporary pin pending benchmark/license confirmation in #81/#82). **Peel Listen 1** (English only, 48 or 73 MB) is a larger, CPU-only alternative. **TinyASR** (33–34 MB, Indonesian/Malay or English/Spanish/Italian/Portuguese, CPU) adds punctuated offline Indonesian. All of them support live preview in the HUD; Whistle, Peel Listen and TinyASR also support live insertion.
 - **Cloud providers**: any OpenAI-compatible endpoint (Groq, OpenAI, Fireworks, Together, Ollama, self-hosted) plus first-class engines for Deepgram, Cloudflare Workers AI, AssemblyAI, Speechmatics, Mistral Voxtral, Gemini, ElevenLabs, and Rev.ai. Several stream live preview and opt-in live insertion over WebSocket. Per-provider models, billing, and live conditions differ — see [docs/providers.md](docs/providers.md).
 - **Provider switching**: switch engines in Settings without restarting the app. Batch transcription always remains the release-time paste and fallback; in preview mode the pasted text comes from the batch transcript.
 - **Clipboard-safe paste**: your previous clipboard is restored after dictation, tagged so clipboard managers ignore dictation fragments.
@@ -36,7 +36,7 @@ Hold the trigger, speak, release. Audio is captured and converted in memory at 1
 
 ### Option 2: Build from Source (1-Line Local Install)
 
-Prerequisites: macOS 14+ on Apple Silicon with Xcode Command Line Tools installed (`xcode-select --install`).
+Prerequisites: macOS 14+ on Apple Silicon with Xcode Command Line Tools installed (`xcode-select --install`) and, for packaging the app, [Rust](https://rustup.rs) 1.85 or newer (it builds TinyASR).
 
 ```bash
 # Clone the repository
