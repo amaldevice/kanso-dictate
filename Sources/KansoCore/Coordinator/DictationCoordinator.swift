@@ -143,6 +143,9 @@ public final class DictationCoordinator: ObservableObject {
     /// Monotonic start of the current recording; the duration cap counts from here.
     private var recordingStartedAt: TimeInterval = 0
     private var lastRecordingDuration: Double = 0
+    /// Something that went wrong without stopping the dictation, shown once
+    /// it has finished.
+    private var pendingNotice: String?
 
     public init(
         recorder: any AudioRecordingService = AudioRecorder(),
@@ -156,6 +159,7 @@ public final class DictationCoordinator: ObservableObject {
         self.secrets = secrets
         self.activeEngine = Self.makeEngineFromPreferences(secrets: secrets)
         self.liveInsertionEnabled = Self.resolvedLiveInsertionEnabled()
+        observeRecordingInterruptions()
     }
 
     public init(
@@ -171,6 +175,27 @@ public final class DictationCoordinator: ObservableObject {
         self.secrets = secrets
         self.activeEngine = activeEngine
         self.liveInsertionEnabled = Self.resolvedLiveInsertionEnabled()
+        observeRecordingInterruptions()
+    }
+
+    /// A recording whose input device changed captures nothing more, so it
+    /// ends as if the trigger had been released.
+    private func observeRecordingInterruptions() {
+        (recorder as? any InterruptibleAudioRecordingService)?.setInterruptionHandler { [weak self] in
+            let changedAt = ProcessInfo.processInfo.systemUptime
+            Task { @MainActor in
+                // A recording started since then is on the new device.
+                guard let self, self.state == .recording, self.recordingStartedAt <= changedAt else { return }
+                self.pendingNotice = "Microphone changed"
+                self.stopDictation()
+            }
+        }
+    }
+
+    /// `.idle`, unless there is a notice the user should see.
+    private func finishedState() -> DictationState {
+        defer { pendingNotice = nil }
+        return pendingNotice.map(DictationState.error) ?? .idle
     }
 
     /// Sets or switches the active speech-to-text engine dynamically.
@@ -390,6 +415,7 @@ public final class DictationCoordinator: ObservableObject {
     /// alongside recording; otherwise behaviour is exactly the batch path.
     public func startDictation() {
         guard state != .recording else { return }
+        pendingNotice = nil
         recordInterruptedInsertion(durationSeconds: lastRecordingDuration)
         let generation = invalidatePipeline()
         resetLivePreview()
@@ -487,13 +513,15 @@ public final class DictationCoordinator: ObservableObject {
         engineIdentifier: String,
         isIncomplete: Bool
     ) {
-        historyStore.addRecord(HistoryRecord(
+        let failure = historyStore.addRecord(HistoryRecord(
             text: text,
             durationSeconds: durationSeconds,
             engineIdentifier: engineIdentifier,
             timestamp: Date(),
             isIncomplete: isIncomplete
         ))
+        // Short, so the HUD shows all of it; the store logs the reason.
+        if failure != nil { pendingNotice = "History not saved to disk" }
     }
 
     /// Arms the recording duration cap: publishes the near-limit warning
@@ -637,7 +665,7 @@ public final class DictationCoordinator: ObservableObject {
                 // preview; its session cleanup stops the native stream session.
                 invalidatePipeline()
                 resetLivePreview()
-                state = .idle
+                state = finishedState()
                 return
             }
 
@@ -680,7 +708,7 @@ public final class DictationCoordinator: ObservableObject {
 
                     self.liveSessionNearLimit = false
                     self.pipelineTask = nil
-                    self.state = .idle
+                    self.state = self.finishedState()
                 } catch {
                     guard !Task.isCancelled, self.pipelineGeneration == generation else { return }
                     self.liveSessionNearLimit = false
@@ -799,7 +827,7 @@ public final class DictationCoordinator: ObservableObject {
                 self.liveLoopTask = nil
                 self.resetLivePreview()
                 self.pipelineTask = nil
-                self.state = .idle
+                self.state = self.finishedState()
             } catch {
                 guard !Task.isCancelled, self.pipelineGeneration == generation else { return }
                 self.liveLoopTask = nil
@@ -907,7 +935,7 @@ public final class DictationCoordinator: ObservableObject {
         if !notices.isEmpty { onErrorNotification?(notices.joined(separator: " ")) }
         resetLivePreview()
         pipelineTask = nil
-        state = endState
+        state = endState == .idle ? finishedState() : endState
     }
 
     @discardableResult

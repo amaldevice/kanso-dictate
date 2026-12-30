@@ -64,10 +64,31 @@ public protocol AudioCaptureEngine: AnyObject, Sendable {
     func prepare()
     func start() throws
     func stop()
+    /// Calls `handler` when the input device changes and capture stops.
+    func observeConfigurationChanges(_ handler: @escaping @Sendable () -> Void)
+}
+
+extension AudioCaptureEngine {
+    /// Captures that have no device to lose.
+    public func observeConfigurationChanges(_ handler: @escaping @Sendable () -> Void) {}
 }
 
 private final class SystemAudioCaptureEngine: AudioCaptureEngine, @unchecked Sendable {
     private let audioEngine = AVAudioEngine()
+    private var observer: (any NSObjectProtocol)?
+
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    func observeConfigurationChanges(_ handler: @escaping @Sendable () -> Void) {
+        observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: audioEngine, queue: nil
+        ) { [weak self] _ in
+            // A change that leaves the engine running loses no audio.
+            if self?.audioEngine.isRunning == false { handler() }
+        }
+    }
 
     func inputFormat() -> AVAudioFormat {
         audioEngine.inputNode.inputFormat(forBus: 0)
@@ -112,6 +133,7 @@ public final class AudioRecorder: @unchecked Sendable {
     private var chunkBuffer: [Float] = []
     private var chunkSize: Int = 16_000
     private var _emittedChunkCount: Int = 0
+    private var interruptionHandler: (@Sendable () -> Void)?
 
     /// Number of chunks emitted in the current/last recording session.
     /// Compare against a consumer's processed count to measure live lag.
@@ -200,6 +222,21 @@ public final class AudioRecorder: @unchecked Sendable {
 
     public init(engine: any AudioCaptureEngine) {
         self.engine = engine
+        engine.observeConfigurationChanges { [weak self] in
+            self?.reportInterruption()
+        }
+    }
+
+    /// Called, on an arbitrary thread, when a recording stops capturing
+    /// because the input device changed. The recording is still open:
+    /// `stopRecording()` returns what was captured.
+    public func setInterruptionHandler(_ handler: @escaping @Sendable () -> Void) {
+        lock.withLock { interruptionHandler = handler }
+    }
+
+    private func reportInterruption() {
+        let handler = lock.withLock { _state == .recording ? interruptionHandler : nil }
+        handler?()
     }
 
     deinit {

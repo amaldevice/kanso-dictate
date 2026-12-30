@@ -49,10 +49,12 @@ public struct HistoryRecord: Identifiable, Codable, Sendable, Equatable {
 /// Thread-safe local file-backed history storage.
 public final class HistoryStore: @unchecked Sendable {
     private let fileURL: URL
+    private let maxRecords: Int
     private let lock = NSLock()
     private var cachedRecords: [HistoryRecord] = []
 
-    public init(fileURL: URL? = nil) {
+    public init(fileURL: URL? = nil, maxRecords: Int = 1_000) {
+        self.maxRecords = maxRecords
         if let fileURL = fileURL {
             self.fileURL = fileURL
         } else {
@@ -68,17 +70,24 @@ public final class HistoryStore: @unchecked Sendable {
         lock.withLock { cachedRecords }
     }
 
-    public func addRecord(_ record: HistoryRecord) {
+    /// Keeps the newest `maxRecords`. Returns why the file could not be
+    /// written, if it could not; the record is kept in memory either way.
+    @discardableResult
+    public func addRecord(_ record: HistoryRecord) -> Error? {
         lock.withLock {
             cachedRecords.insert(record, at: 0) // Newest first
-            persistLocked()
+            if cachedRecords.count > maxRecords {
+                cachedRecords.removeLast(cachedRecords.count - maxRecords)
+            }
+            return persistLocked()
         }
     }
 
-    public func clear() {
+    @discardableResult
+    public func clear() -> Error? {
         lock.withLock {
             cachedRecords.removeAll()
-            persistLocked()
+            return persistLocked()
         }
     }
 
@@ -100,8 +109,13 @@ public final class HistoryStore: @unchecked Sendable {
     }
 
     /// Writes while `lock` is held, so files land in the order changes happened.
-    private func persistLocked() {
-        guard let data = try? JSONEncoder().encode(cachedRecords) else { return }
-        try? data.write(to: fileURL, options: .atomic)
+    private func persistLocked() -> Error? {
+        do {
+            try JSONEncoder().encode(cachedRecords).write(to: fileURL, options: .atomic)
+            return nil
+        } catch {
+            NSLog("KansoDictate: history could not be saved: %@", error.localizedDescription)
+            return error
+        }
     }
 }
