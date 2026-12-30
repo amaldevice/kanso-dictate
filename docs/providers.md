@@ -14,6 +14,21 @@ they appear.
   - Groq `whisper-large-v3-turbo` achieves sub-250ms round-trip transcription.
   - Multipart/form-data streaming constructed in memory with custom vocabulary prompt biasing and automatic endpoint URL normalization.
 
+## Whistle Indonesian (ARBO, local)
+
+A second Model Variant of **Whistle (Local)**: [ARBO `whistle-id`](https://huggingface.co/arbo-team/arbo-asr-id), a fine-tune of Cactus Compute's Whistle. Checkpoint `v7-soup50`, 29.35 MB, pinned by revision and SHA-256.
+
+- **Languages:** `id` and `en`. The original Whistle stays the recommendation for English.
+- **No punctuation:** Indonesian output is lowercase without punctuation. TinyASR writes both.
+- **Accuracy** has not been benchmarked on real speech here; the maintainer closed that comparison (#81) without running it.
+- **Licence:** Apache-2.0 as stated in the model card's metadata; see `ThirdPartyLicenses/ARBO-whistle-id-NOTICE.txt`.
+
+**Smoke test** with the pinned library and weights, using any Indonesian WAV (put `name.wav<TAB>condition<TAB>what is said` in `<folder>/clips.tsv`; the model downloads on first run):
+
+```sh
+swift run -c release KansoBenchmark run <folder> arbo-v7-soup50
+```
+
 ## Peel Listen 1 (local, English only)
 
 [Peel Listen 1](https://huggingface.co/BananaPeelLabs/peel-listen-1) runs on the CPU through `sherpa-onnx`; audio never leaves the Mac. The model downloads once, pinned by revision and SHA-256.

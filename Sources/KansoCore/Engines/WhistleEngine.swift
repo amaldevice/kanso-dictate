@@ -96,7 +96,7 @@ public struct WhistleModelVariant: Sendable, Equatable, Identifiable {
     )
 
     /// ARBO Indonesian Whistle variant (29.35 MB, Indonesian + English).
-    /// Temporary pin until the benchmark ticket selects the final checkpoint.
+    /// The v7-soup50 checkpoint; it was not compared with others (#81).
     public static let whistleID = WhistleModelVariant(
         id: "whistle-id",
         displayName: "Whistle Indonesian (ARBO)",
