@@ -11,12 +11,23 @@ A minimalist, local-first macOS dictation assistant written in pure Swift 6 for 
 ## Features
 
 - **Push to talk**: hold `Right Option` to speak, release to transcribe and type at the cursor. Accidental taps under 300 ms are discarded. Optional tap-to-toggle mode in Settings for hands-free dictation.
-- **Local engines**: Whistle and WhisperKit (offline, Neural Engine) run entirely on your Mac. Whistle supports two selectable variants in Settings — the default 16.9 MB model (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`; recommended for English) and an Indonesian ARBO `whistle-id` variant (29.35 MB, `id` and `en`, not benchmarked on real speech). **Peel Listen 1** (English only, 48 or 73 MB) is a larger, CPU-only alternative. **TinyASR** (33–34 MB, Indonesian/Malay or English/Spanish/Italian/Portuguese, CPU) adds punctuated offline Indonesian. All of them support live preview in the HUD; Whistle, Peel Listen and TinyASR also support live insertion.
+- **Local engines**: everything runs on-device and offline after the one-time model download. **Whistle** (CPU) is the default: 16.9 MB for English and six other European languages (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`), or the 29.35 MB ARBO `whistle-id` variant for Indonesian/English (lowercase, no punctuation; not benchmarked on real speech). **TinyASR** (CPU, 33–34 MB) adds punctuated offline Indonesian/Malay and English/Spanish/Italian/Portuguese. **Peel Listen 1** (English only, CPU, 48 or 73 MB) is a larger alternative, and **WhisperKit** runs on the Neural Engine with a model selectable in Settings. All support live preview in the HUD; Whistle, Peel Listen and TinyASR also support live insertion (WhisperKit is batch-only).
+- **Secure secrets**: provider API keys and tokens are stored in the login Keychain (service `com.amaldevice.KansoDictate.secrets`), never in UserDefaults.
 - **Cloud providers**: any OpenAI-compatible endpoint (Groq, OpenAI, Fireworks, Together, Ollama, self-hosted) plus first-class engines for Deepgram, Cloudflare Workers AI, AssemblyAI, Speechmatics, Mistral Voxtral, Gemini, ElevenLabs, and Rev.ai. Several stream live preview and opt-in live insertion over WebSocket. Per-provider models, billing, and live conditions differ — see [docs/providers.md](docs/providers.md).
 - **Provider switching**: switch engines in Settings without restarting the app. Batch transcription always remains the release-time paste and fallback; in preview mode the pasted text comes from the batch transcript.
 - **Clipboard-safe paste**: your previous clipboard is restored after dictation, tagged so clipboard managers ignore dictation fragments.
 - **Menu bar agent**: no Dock icon, light idle footprint, and a local dictation history (the newest 1,000 entries) with timestamps and one-click copy.
 - **Text polish**: batch transcripts get deterministic cleanup only (whitespace, capitalization). Live-inserted text is never edited after the fact.
+
+## What's new in v0.4.0
+
+- Local Indonesian dictation: **TinyASR** (punctuated, `id` / `ms`) and **ARBO `whistle-id`** (lowercase, `id` / `en`).
+- **Peel Listen 1** local English engine, with live preview and live insertion.
+- Provider API keys moved to the **login Keychain**.
+- Live WebSocket reliability fixes (setup timeout, abnormal disconnects, trailing segments) and recording/history fixes (microphone changes end the recording cleanly, history capped at 1,000 entries).
+- Indonesian STT benchmark harness (`swift run KansoBenchmark`).
+
+See the [v0.4.0 release notes](https://github.com/amaldevice/kanso-dictate/releases/tag/v0.4.0) for the full list.
 
 ## How dictation works
 
@@ -31,7 +42,7 @@ Hold the trigger, speak, release. Audio is captured and converted in memory at 1
 1. Download the latest release (`Kanso-Dictate-vX.Y.Z-macos-arm64.dmg`) from [Releases](https://github.com/amaldevice/kanso-dictate/releases).
 2. Open the DMG and drag **Kanso Dictate** into the **Applications** folder.
 3. Open **Kanso Dictate** via Spotlight (`Cmd + Space`).
-4. Open **Settings...** from the menu bar. Select **Whistle (Local)** as the recommended default Speech-to-Text provider. Keep the default **Whistle** variant (16.9 MB) for English (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`), or switch to **ARBO whistle-id** (29.35 MB) for offline Indonesian (`id` / `en`; output is lowercase without punctuation, and its accuracy has not been benchmarked here). You can also use **WhisperKit** or a remote provider.
+4. Open **Settings...** from the menu bar and pick a Speech-to-Text provider. **Whistle (Local)** is the recommended default: keep the default **Whistle** variant (16.9 MB) for English (`en`, `de`, `fr`, `es`, `it`, `nl`, `pl`), or switch to **ARBO whistle-id** (29.35 MB) for offline Indonesian (`id` / `en`; output is lowercase without punctuation, and its accuracy has not been benchmarked here). For punctuated offline Indonesian, choose **TinyASR** (`id-ms`, 33 MB). **Peel Listen 1** is an English-only CPU alternative, **WhisperKit** supports many languages on the Neural Engine, and remote providers are also available — see [docs/providers.md](docs/providers.md) for details.
 5. Enable **Accessibility** for app control/text insertion and **Input Monitoring** for the global Option hotkey under System Settings → Privacy & Security; refresh status in Settings.
 
 ### Option 2: Build from Source (1-Line Local Install)
